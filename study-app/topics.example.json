@@ -233,16 +233,14 @@
           "topics": [
             "m-diff"
           ],
-          "focus": "Differentiation",
-          "guess": true
+          "focus": "Introduction to differentiation, first principles, tangents, normals, and optimization (maxima and minima)."
         },
         {
           "week": 12,
           "topics": [
             "m-diff"
           ],
-          "focus": "Differentiation",
-          "guess": true
+          "focus": "Stationary points, increasing and decreasing functions, points of inflection, and optimisation using differentiation"
         },
         {
           "week": 13,
@@ -675,16 +673,14 @@
           "topics": [
             "c-energetics"
           ],
-          "focus": "Energetics and Hess's law",
-          "guess": true
+          "focus": "Introduction to chemical energetics, enthalpy changes, and bond enthalpy calculations"
         },
         {
           "week": 11,
           "topics": [
             "c-kinetics"
           ],
-          "focus": "Kinetics and rate equations",
-          "guess": true
+          "focus": "Introduction to reaction kinetics and definition of rate of reaction"
         },
         {
           "week": 12,

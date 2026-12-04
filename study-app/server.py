@@ -7,12 +7,14 @@ Your Gemini API key is stored in study-app/.env on this Mac only.
 import base64
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,9 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -372,9 +376,12 @@ def agy_out_of_quota(model, err):
     print(f"agy: {model} is out of quota for {secs // 3600}h; using the next model", flush=True)
 
 
+AGY_PICK = threading.local()          # a job can ask for its own models and time limit (mock exams: the best models)
+
+
 def agy_chain(think):
     """The chosen model first, then Gemini Flash (high, medium, low): whichever still has quota."""
-    order = [agy_model(think), "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", agy_model(not think)]
+    order = [*getattr(AGY_PICK, "models", []), agy_model(think), "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", agy_model(not think)]
     chain = list(dict.fromkeys(m for m in order if m))
     ok = [m for m in chain if AGY_QUOTA.get(m, 0) < time.time()]
     return ok or chain[-1:]
@@ -422,13 +429,13 @@ def agy_call(contents, system=None, schema=None, think=True):
                     mime = d.get("mimeType") or d.get("mime_type") or "image/jpeg"
                     name = f"image{n_img}{mimetypes.guess_extension(mime) or '.jpg'}"
                     (work / name).write_bytes(base64.b64decode(d["data"]))
-                    chunk.append(f"[Image attached: open the file {name} in your folder and look at it carefully.]")
+                    chunk.append(f"[File attached: open the file {name} in your folder and look at it carefully.]")
             turns.append(("STUDENT" if m.get("role", "user") == "user" else "YOU (your earlier reply)", "\n".join(chunk)))
         body = turns[0][1] if len(turns) == 1 else (
             "CONVERSATION SO FAR:\n\n" + "\n\n".join(f"--- {w} ---\n{t}" for w, t in turns)
             + "\n\nWrite your next reply to the student's last message.")
         prompt = ("You are the AI engine of Study Desk, a study app. Work only from the text below: do not run commands, "
-                  "edit files, browse or search" + (", apart from opening the attached image files" if n_img else "")
+                  "edit files, browse or search" + (", apart from opening the attached files" if n_img else "")
                   + ". Reply directly with the answer itself.\n\n"
                   + (f"INSTRUCTIONS:\n{system}\n\n" if system else "") + body)
         msg = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
@@ -439,14 +446,16 @@ def agy_call(contents, system=None, schema=None, think=True):
                 cmd += ["--json-schema", json.dumps(_no_ordering(schema))]
             with AGY_SLOTS:
                 try:
-                    r = subprocess.run(cmd, input=msg, capture_output=True, text=True, cwd=work, timeout=AGY_TIMEOUT, env=agy_env())
+                    limit = getattr(AGY_PICK, "timeout", AGY_TIMEOUT)
+                    r = subprocess.run(cmd, input=msg, capture_output=True, text=True, cwd=work, timeout=limit, env=agy_env())
                 except subprocess.TimeoutExpired:
-                    raise AgyError(f"no answer in {AGY_TIMEOUT // 60} minutes")
+                    raise AgyError(f"no answer in {limit // 60} minutes")
             res = next((json.loads(l)["result"] for l in r.stdout.splitlines() if l.startswith('{"event":"result"')), None)
             err = (res or {}).get("error") or ""
             if res and res.get("status") != "SUCCESS" and re.search(r"quota|rate limit|resets in", err, re.I):
                 agy_out_of_quota(model, err)
                 continue
+            AGY_PICK.used = model
             break
         if not res or res.get("status") != "SUCCESS":
             raise AgyError((res or {}).get("error") or (r.stderr or r.stdout)[-300:] or f"exit {r.returncode}")
@@ -561,8 +570,253 @@ def user_parts(text, image=None):
 
 
 def history_contents(messages):
-    return [{"role": "user" if m["role"] == "user" else "model", "parts": user_parts(m["text"], m.get("image"))}
+    return [{"role": "user" if m["role"] == "user" else "model",
+             "parts": user_parts(m["text"], m.get("image")) + attached_parts(m.get("files") or [])}
             for m in messages[-24:]]
+
+
+# ----- files the student attaches in the assistant chat: kept on this Mac for 30 days, read in full -----
+ASSIST_DIR = DATA / "assistant-files"
+ATTACH_MAX = 150_000                     # characters of one file's text the assistant reads
+DOC_EXT = (".pdf", ".docx", ".pptx")
+PLAIN_EXT = (".txt", ".md", ".csv", ".tex", ".json", ".py", ".html")
+
+
+def doc_text(path):
+    if path.suffix in PLAIN_EXT:
+        return path.read_text(errors="replace").strip()
+    code = ("import sys, pathlib, extract_text as x\np = pathlib.Path(sys.argv[1])\n"
+            "try:\n    t = x.HANDLERS[p.suffix](p)\nexcept Exception:\n    t = x.FALLBACKS[p.suffix](p)\nsys.stdout.write(t)")
+    py = VENV_PY if VENV_PY.exists() else Path(sys.executable)
+    r = subprocess.run([str(py), "-c", code, str(path)], cwd=str(APP), capture_output=True, text=True, timeout=180)
+    if r.returncode:
+        raise ValueError(f"couldn't read {path.name}")
+    return r.stdout.strip()
+
+
+def api_assistant_attach(b):
+    name = Path(str(b.get("name") or "file")).name[:120] or "file"
+    ext, mime = Path(name).suffix.lower(), str(b.get("mime") or "")
+    raw = base64.b64decode(b.get("data") or "")
+    if not raw:
+        raise ValueError(f"{name} is empty")
+    if mime.startswith("image/"):
+        kind = "image"
+    elif ext in DOC_EXT + PLAIN_EXT:
+        kind = "doc"
+    else:
+        raise ValueError(f"{name}: this type of file can't be read. Send a PDF, Word, PowerPoint, text file or photo.")
+    ASSIST_DIR.mkdir(parents=True, exist_ok=True)
+    old = time.time() - 30 * 86400
+    for f in ASSIST_DIR.iterdir():
+        if f.stat().st_mtime < old:
+            f.unlink(missing_ok=True)
+    fid = hashlib.sha1(raw).hexdigest()[:16]
+    src = ASSIST_DIR / f"{fid}{ext or mimetypes.guess_extension(mime) or ''}"
+    src.write_bytes(raw)
+    meta = {"id": fid, "name": name, "kind": kind, "file": src.name,
+            "mime": mime or mimetypes.guess_type(name)[0] or "application/octet-stream"}
+    if kind == "doc":
+        text = doc_text(src)
+        (ASSIST_DIR / f"{fid}.txt").write_text(text)
+        meta["chars"] = len(text)
+        pages = max(1, len(re.findall(r"--- page \d+ ---", text)))
+        words = len(re.sub(r"--- page \d+ ---.*", "", text).split())
+        meta["scanned"] = ext == ".pdf" and words < 15 * pages        # a scan with no text layer: send the PDF itself
+    (ASSIST_DIR / f"{fid}.json").write_text(json.dumps(meta))
+    return {"id": fid, "name": name, "kind": kind, "chars": meta.get("chars"), "scanned": meta.get("scanned", False),
+            "long": meta.get("chars", 0) > ATTACH_MAX}
+
+
+def attached_parts(files):
+    parts = []
+    for f in files[:10]:
+        fid, name = str(f.get("id", "")), str(f.get("name", ""))[:120]
+        info = ASSIST_DIR / f"{fid}.json"
+        if not re.fullmatch(r"[0-9a-f]{16}", fid) or not info.exists():
+            parts.append({"text": f"[The attached file {name} is no longer available: files are kept for 30 days.]"})
+            continue
+        meta = json.loads(info.read_text())
+        if meta["kind"] == "image" or meta.get("scanned"):
+            parts.append({"text": f"[Attached file: {meta['name']}]"})
+            parts.append({"inlineData": {"mimeType": meta["mime"], "data": base64.b64encode((ASSIST_DIR / meta["file"]).read_bytes()).decode()}})
+        else:
+            text = (ASSIST_DIR / f"{fid}.txt").read_text()
+            parts.append({"text": f"[Attached file: {meta['name']}]\n{text[:ATTACH_MAX]}"
+                                  + ("\n[The rest of this file was cut off: it is too long.]" if len(text) > ATTACH_MAX else "")})
+    return parts
+
+
+# ----- links the student sends in the assistant chat: the app opens each one and gives the assistant its text -----
+LINK_MAX = 60_000                        # characters of one linked page the assistant reads
+LINKS_MAX = 250_000                      # characters of all linked pages in one answer
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+")
+
+
+def message_links(messages):
+    urls = []
+    for m in messages[-24:]:
+        if m.get("role") != "user":
+            continue
+        for u in URL_RE.findall(str(m.get("text", ""))):
+            u = u.rstrip(".,;:!?»”’'")
+            while u.endswith(")") and u.count(")") > u.count("("):
+                u = u[:-1]
+            if u not in urls:
+                urls.append(u)
+    return urls[:10]
+
+
+class _PageText(HTMLParser):
+    """The readable text of a web page: headings, paragraphs and list items, without menus, scripts and footers."""
+    SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "form", "button", "iframe", "template", "select"}
+    BLOCK = {"p", "div", "section", "li", "blockquote", "pre", "td", "th", "figcaption", "br", "tr", "dd", "dt",
+             "h1", "h2", "h3", "h4", "h5", "h6", "article", "main", "table", "ul", "ol"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip, self.inside, self.buf, self.blocks = 0, 0, [], []
+        self.title, self.og_title, self.in_title, self.heading = "", "", False, False
+
+    def flush(self):
+        text = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+        self.buf = []
+        if text:
+            self.blocks.append((("## " if self.heading else "") + text, self.inside > 0))
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta" and a.get("property") == "og:title":
+            self.og_title = a.get("content") or ""
+        if tag == "title":
+            self.in_title = True
+        if tag in self.SKIP:
+            self.skip += 1
+        if tag in self.BLOCK:
+            self.flush()
+            self.heading = tag in ("h1", "h2", "h3", "h4")
+        if tag in ("article", "main"):
+            self.inside += 1
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+        if tag in self.BLOCK:
+            self.flush()
+            self.heading = False
+        if tag in ("article", "main") and self.inside:
+            self.inside -= 1
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        elif not self.skip:
+            self.buf.append(data)
+
+    def result(self):
+        self.flush()
+        main = [t for t, inside in self.blocks if inside]
+        blocks = main if sum(map(len, main)) > 1500 else [t for t, _ in self.blocks]
+        seen, keep = set(), []
+        for t in blocks:
+            if t in seen or (len(t.split()) < 4 and not t.startswith("## ")):
+                continue
+            seen.add(t)
+            keep.append(t)
+        return re.sub(r"\s+", " ", self.og_title or self.title).strip(), "\n\n".join(keep)
+
+
+def _public_host(url):
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        return all(ipaddress.ip_address(a[4][0].split("%")[0]).is_global
+                   for a in socket.getaddrinfo(p.hostname, p.port or 443, proto=socket.IPPROTO_TCP))
+    except (OSError, ValueError):
+        return False
+
+
+class _PublicRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _public_host(newurl):
+            raise ValueError("the link redirects to a local address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_link(url):
+    """{url, title, text, ok, error} for one link; kept on this Mac for 30 days so a chat doesn't refetch it."""
+    ASSIST_DIR.mkdir(parents=True, exist_ok=True)
+    cache = ASSIST_DIR / f"link-{hashlib.sha1(url.encode()).hexdigest()[:16]}.json"
+    if cache.exists() and cache.stat().st_mtime > time.time() - 30 * 86400:
+        out = json.loads(cache.read_text())
+        if out["ok"] or cache.stat().st_mtime > time.time() - 600:     # a failed link is tried again after 10 minutes
+            return out
+    out = {"url": url, "title": "", "text": "", "ok": False, "error": ""}
+    try:
+        if not _public_host(url):
+            raise ValueError("not a public web address")
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8", "Accept-Language": "en-GB,en;q=0.9"})
+        with urllib.request.build_opener(_PublicRedirects).open(req, timeout=20) as r:
+            raw, ctype = r.read(15_000_000), r.headers.get("Content-Type", "")
+            charset = r.headers.get_content_charset()
+        if raw[:5] == b"%PDF-" or "pdf" in ctype:
+            tmp = ASSIST_DIR / f"{cache.stem}.pdf"
+            tmp.write_bytes(raw)
+            try:
+                text = re.sub(r"\n{3,}", "\n\n", doc_text(tmp))
+            finally:
+                tmp.unlink(missing_ok=True)
+            first = [ln.strip() for ln in text.splitlines()[:15] if len(ln.strip()) > 8 and not ln.startswith("--- page")]
+            title = first[0] if first else urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]) or url
+        elif "html" in ctype or raw.lstrip()[:1] == b"<":
+            m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", raw[:4000], re.I)
+            try:
+                page = raw.decode(charset or (m and m.group(1).decode()) or "utf-8", errors="replace")
+            except LookupError:
+                page = raw.decode("utf-8", errors="replace")
+            parser = _PageText()
+            parser.feed(page)
+            title, text = parser.result()
+        elif ctype.startswith("text/"):
+            title, text = url, raw.decode(charset or "utf-8", errors="replace")
+        else:
+            raise ValueError(f"this kind of file can't be read ({ctype.split(';')[0] or 'unknown'})")
+        out.update(title=title[:200], text=text.strip())
+        if len(out["text"]) < 300:
+            raise ValueError("almost no text on the page: it may be behind a login or paywall, or built by scripts")
+        out["ok"] = True
+    except urllib.error.HTTPError as e:
+        out["error"] = {401: "needs a login", 403: "the site refused access (login, paywall or bot block)",
+                        404: "page not found"}.get(e.code, f"the site answered with error {e.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        out["error"] = f"couldn't connect ({getattr(e, 'reason', e)})"
+    except ValueError as e:
+        out["error"] = str(e)
+    cache.write_text(json.dumps(out))
+    return out
+
+
+def links_material(urls):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pages = list(pool.map(fetch_link, urls))
+    parts, total = [], 0
+    for p in pages:
+        if not p["ok"]:
+            parts.append(f"\n\n===== LINK: {p['url']} =====\n[Could not be opened: {p['error']}.]")
+            continue
+        room = min(LINK_MAX, LINKS_MAX - total)
+        text = p["text"][:max(room, 0)]
+        cut = len(p["text"]) > len(text)
+        parts.append(f"\n\n===== LINK: {p['url']} =====\nTITLE: {p['title']}\n{text}"
+                     + ("\n[The rest of this page was cut off: it is too long.]" if cut else ""))
+        total += len(text)
+    return "".join(parts), [{"url": p["url"], "title": p["title"], "ok": p["ok"], **({} if p["ok"] else {"error": p["error"]})}
+                            for p in pages]
 
 
 STYLE = (
@@ -1008,6 +1262,7 @@ TUTOR_RULES_WRITTEN = (
 
 def tidy_math(text):
     """Repair the LaTeX delimiters the model sometimes gets wrong, so formulas always render."""
+    text = text.replace("\\$", "\x00")                          # "\$30" is money: keep it out of the $ counting
     text = re.sub(r"\$(?:\]|\|(?![^$\n]*\|))", "$$", text)       # "$|" typed instead of "$$" (not "$|x|$", a modulus)
     for ch, letter in (("\t", "t"), ("\f", "f"), ("\r", "r"), ("\b", "b")):   # "\text" sent as TAB + "ext", etc.
         text = re.sub(re.escape(ch) + r"(?=[a-z])", lambda m: "\\" + letter, text)
@@ -1019,7 +1274,7 @@ def tidy_math(text):
     text = "\n".join(out)
     if text.count("$$") % 2:                                     # an unclosed display formula
         text = text.replace("$$", "$")
-    return text
+    return text.replace("\x00", "\\$")
 
 
 def tutor_reply(tid, messages, system):
@@ -1130,17 +1385,90 @@ def assistant_context(current_topic=None):
     return ctx
 
 
+ASSIST_FILES_MAX = 300_000              # characters of course files one assistant answer reads
+PICK_SCHEMA = {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "integer"}}}, "required": ["files"]}
+
+
+def assistant_pick_files(messages, subject=None):
+    """The course files the student's question needs. The file paths name the subject, week, lesson and title,
+    so one quick AI pick over the list finds the readings, slides and task briefs the student means."""
+    asks = [str(m.get("text", ""))[:1500] for m in messages if m.get("role") == "user"][-3:]
+    if not asks:
+        return []
+    pool = [f for f in ALL_FILES if subject and f.startswith(subject + "/")] or list(ALL_FILES)
+    catalog = "\n".join(f"{i}. {f.removesuffix('.txt')}" for i, f in enumerate(pool))
+    prompt = ("A student is asking their study assistant something. Below is the list of their course files (text "
+              "versions of everything their teachers uploaded: readings, slides, worksheets, task briefs). Pick the files "
+              "the assistant must read to answer the LATEST message well: the texts, readings and briefs it refers to, "
+              "and close relatives (the other texts of the same seminar or lesson). Most relevant first, at most 15. "
+              "Return an empty list only if no course file could help (e.g. pure planning or motivation).\n\n"
+              "STUDENT'S RECENT MESSAGES (latest last):\n" + "\n---\n".join(asks) + "\n\nCOURSE FILES:\n" + catalog)
+    try:
+        out = gemini([{"role": "user", "parts": [{"text": prompt}]}], None, PICK_SCHEMA, 0.0, think=False)
+    except GeminiError as e:
+        print(f"assistant file pick failed: {e}", flush=True)
+        return []
+    seen, picked = set(), []
+    for i in out.get("files", []):
+        if isinstance(i, int) and 0 <= i < len(pool) and i not in seen:
+            seen.add(i)
+            picked.append(pool[i])
+    return picked[:15]
+
+
+def files_material(files, limit=ASSIST_FILES_MAX):
+    parts, used, total = [], [], 0
+    for f in files:
+        try:
+            text = re.sub(r"\n{3,}", "\n\n", (TEXT / f).read_text(errors="ignore")).strip()
+        except OSError:
+            continue
+        chunk = f"\n\n===== FILE: {f.removesuffix('.txt')} =====\n{text}"
+        if len(text) < 40 or total + len(chunk) > limit:
+            continue
+        parts.append(chunk)
+        used.append(f)
+        total += len(chunk)
+    return "".join(parts), used
+
+
 def api_assistant(b):
     system = (STYLE + "\nYou are the student's personal study assistant inside the Study Desk app. You know their "
               "programme, schedule, exams and progress (below). Help them plan, decide what to study, explain things "
               "and stay motivated. Base any claim about their progress ONLY on the data below; if the data is empty, "
               "say so plainly. Keep answers focused and practical. The app has: Today page, subject pages, topic pages "
-              "(Tutor, Practice questions, Flashcards, Files), Flashcards review, Profile (statistics), Settings.\n\n"
+              "(Tutor, Practice questions, Flashcards, Files), Flashcards review, Profile (statistics), Settings. "
+              "The student can attach files (PDFs, slides, Word documents, photos) to a message: read every attached "
+              "file in full and base your answer on it.\n\n"
               + assistant_context(b.get("topic")))
-    answer = gemini(history_contents(b.get("messages", [])), system, temperature=0.5)
+    if b.get("topic") in TOPICS:
+        system += (f"\n\nTHIS CHAT: the student keeps a separate chat for each topic, and this one is about "
+                   f"{topic_label(b['topic'])}. Keep your answers to this topic unless they clearly ask about something else.")
+    elif b.get("subject") in CONFIG["subjects"]:
+        system += (f"\n\nTHIS CHAT: the student keeps a separate chat for each subject, and this one is about "
+                   f"{b['subject']}. Keep your answers to this subject unless they clearly ask about something else.")
+    read = []
+    if b.get("topic") not in TOPICS:          # a topic chat already has its topic's files (above)
+        subject = b.get("subject") if b.get("subject") in CONFIG["subjects"] else None
+        material, read = files_material(assistant_pick_files(b.get("messages", []), subject))
+        if material:
+            system += ("\n\nCOURSE FILES FOR THIS ANSWER (full text, picked from the student's IntoStudy/Compass files for "
+                       "this question). Use them: name the text and author when you use an idea, and quote short exact "
+                       "phrases when it helps. Never say you can't see the course files. If the student means a file "
+                       "that is not here, say which files you do have and ask them for its name." + material)
+    links = []
+    urls = message_links(b.get("messages", []))
+    if urls:
+        material, links = links_material(urls)
+        system += ("\n\nPAGES FROM THE STUDENT'S LINKS (the app opened every link the student sent in this chat and "
+                   "gives you the text below; you can read them all). Use them fully: name the article or site when "
+                   "you use an idea, and quote short exact phrases when it helps. For a link marked 'Could not be "
+                   "opened', say so plainly with the reason, and suggest the student downloads the article and "
+                   "attaches it as a file. Never pretend you read a page that could not be opened." + material)
+    answer = tidy_math(gemini(history_contents(b.get("messages", [])), system, temperature=0.5))
     with LOCK:
         log_event("assistant", b.get("topic") if b.get("topic") in TOPICS else None)
-    return {"answer": answer}
+    return {"answer": answer, "read": [f.removesuffix(".txt").rsplit("/", 1)[-1] for f in read], "links": links}
 
 
 def api_insights(_):
@@ -1155,6 +1483,388 @@ def api_insights(_):
     with LOCK:
         log_event("insights")
     return {"answer": answer}
+
+
+# ---------- Exam prep: mock tests written like the real NCUK papers, from the student's own past papers ----------
+MOCK_MODELS = ["gemini-4-hydrogen-high", "gemini-4-argon-high"]    # the best models: quality matters more than speed
+MOCK_TIMEOUT = 1500                                                 # seconds for one model call
+MOCK_KEEP = 25                                                      # mocks kept per subject
+EXAM_DIR = DATA / "exams"
+PAPER_NAME = re.compile(r"\b(EoS1|exemplar|mock|practice paper|past paper|exam mark scheme)\b", re.I)
+PAPER_SKIP = re.compile(r"top tips|\bstart(ed)?\b|WS - Copy|\bans\b|answers", re.I)
+SPEC_NAME = re.compile(r"assm spec|syllabus(?! overview)", re.I)
+MS_NAME = re.compile(r"\bMS\b|mark scheme", re.I)
+MOCK_DIFF = {
+    "easier": ("a little easier than the real test: the same format, topics and question styles, but more "
+               "straightforward numbers and fewer steps in the hardest parts. Still real exam questions, not drills."),
+    "real": ("exactly the difficulty of the real test: the same spread, from quick opening parts to the hardest final "
+             "parts, as in the real papers."),
+    "harder": ("harder than the real test, for top marks: the hardest end of what the real papers ask, more multi-step "
+               "parts and less familiar contexts, but strictly inside the syllabus and in the real question styles."),
+}
+MOCK_SCHEMA = {"type": "object", "properties": {
+    "title": {"type": "string"}, "time_minutes": {"type": "integer"}, "instructions": {"type": "string"},
+    "questions": {"type": "array", "items": {"type": "object", "properties": {
+        "n": {"type": "integer"}, "topic": {"type": "string"}, "marks": {"type": "integer"},
+        "question": {"type": "string"}, "figure": FIGURE, "mark_scheme": {"type": "string"},
+        "answer": {"type": "string"}}, "required": ["n", "topic", "marks", "question", "mark_scheme", "answer"]}},
+    "changes": {"type": "array", "items": {"type": "string"}}},
+    "required": ["title", "time_minutes", "instructions", "questions"]}
+MOCK_MARK_SCHEMA = {"type": "object", "properties": {
+    "results": {"type": "array", "items": {"type": "object", "properties": {
+        "n": {"type": "integer"}, "score": {"type": "number"}, "feedback": {"type": "string"}},
+        "required": ["n", "score", "feedback"]}},
+    "deductions": {"type": "array", "items": {"type": "object", "properties": {
+        "reason": {"type": "string"}, "marks": {"type": "number"}}, "required": ["reason", "marks"]}},
+    "summary": {"type": "string"}}, "required": ["results", "summary"]}
+
+
+PART_RE = re.compile(r"^\W*\(([a-h])\)(?:\s*\(([ivx]+)\))?|^\W*\(([ivx]+)\)", re.M)
+FIX_SCHEMA = {"type": "object", "properties": {"fixes": {"type": "array", "items": {"type": "object", "properties": {
+    "n": {"type": "integer"}, "mark_scheme": {"type": "string"}, "answer": {"type": "string"}},
+    "required": ["n", "mark_scheme", "answer"]}}}, "required": ["fixes"]}
+
+
+def question_parts(text):
+    """The parts a question asks, like (a), (b)(i), (b)(ii): each needs its own lines in the mark scheme."""
+    labels, cur = [], None
+    for m in PART_RE.finditer(text):
+        if m.group(1):
+            cur = m.group(1)
+            labels.append(f"({cur})" + (f"({m.group(2)})" if m.group(2) else ""))
+        else:
+            labels.append(f"({cur})({m.group(3)})" if cur else f"({m.group(3)})")
+    return [lb for lb in dict.fromkeys(labels) if not any(o != lb and o.startswith(lb) for o in labels)]
+
+
+def ms_gaps(q):
+    ms = re.sub(r"\s+", "", q.get("mark_scheme") or "")
+    return [lb for lb in question_parts(q.get("question") or "") if lb not in ms and lb.replace(")(", ")") not in ms]
+
+
+def exam_slug(subject):
+    return re.sub(r"[^a-z0-9]+", "-", subject.lower()).strip("-")
+
+
+def exam_load(subject):
+    if cloud.on():
+        return cloud.get(f"exams/{exam_slug(subject)}.json", None) or []
+    return read_json(EXAM_DIR / f"{exam_slug(subject)}.json", None) or []
+
+
+def exam_save(subject, mocks):
+    mocks = mocks[:MOCK_KEEP]
+    if cloud.on():
+        return cloud.put(f"exams/{exam_slug(subject)}.json", mocks)
+    EXAM_DIR.mkdir(parents=True, exist_ok=True)
+    write_atomic(EXAM_DIR / f"{exam_slug(subject)}.json", json.dumps(mocks, ensure_ascii=False, indent=1))
+
+
+def exam_update(subject, mid, **fields):
+    with LOCK:
+        mocks = exam_load(subject)
+        for m in mocks:
+            if m["id"] == mid:
+                m.update(fields)
+        exam_save(subject, mocks)
+
+
+def exam_samples(subject):
+    """The subject's real papers, mark schemes and assessment spec: text files, plus scans (no text layer) as PDFs."""
+    seen, texts, scans = set(), [], []
+    for f in ALL_FILES:
+        if not f.startswith(subject + "/"):
+            continue
+        name = f.rsplit("/", 1)[-1].removesuffix(".txt")
+        if not (SPEC_NAME.search(name) or (PAPER_NAME.search(name) and not PAPER_SKIP.search(name))):
+            continue
+        try:
+            raw = (TEXT / f).read_bytes()
+        except OSError:
+            continue
+        h = hashlib.md5(raw).hexdigest()
+        if h in seen:                                  # the same paper copied into several folders
+            continue
+        seen.add(h)
+        if len(raw.strip()) < 400:
+            o = original_for(f)
+            if o and o.suffix.lower() == ".pdf" and o.stat().st_size < 8_000_000:
+                scans.append((name, o))
+        else:
+            texts.append((name, re.sub(r"\n{3,}", "\n\n", raw.decode(errors="ignore")).strip()))
+    first = lambda n: (not SPEC_NAME.search(n), "eos1" not in n.lower(), n)      # spec, then End of Semester 1 papers
+    return sorted(texts, key=lambda x: first(x[0])), sorted(scans, key=lambda x: first(x[0]))[:4]
+
+
+def samples_parts(subject, only_ms=False, limit=220_000):
+    texts, scans = exam_samples(subject)
+    body, total = "", 0
+    for name, text in texts:
+        if only_ms and not (MS_NAME.search(name) or SPEC_NAME.search(name)):
+            continue
+        chunk = f"\n\n===== REAL FILE: {name} =====\n{text}"
+        if total + len(chunk) > limit:
+            continue
+        body += chunk
+        total += len(chunk)
+    parts = [{"text": body}]
+    if not only_ms:
+        for name, o in scans:
+            parts.append({"text": f"[Scanned real paper: {name}. The file is attached.]"})
+            parts.append({"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(o.read_bytes()).decode()}})
+    return parts, [n for n, _ in texts] + [n for n, _ in scans]
+
+
+def mock_topics(subject, ids):
+    s = CONFIG["subjects"][subject]
+    tids = [t for t in ids if t in TOPICS and TOPICS[t]["subject"] == subject]
+    if not tids:              # the whole test: every topic taught before it (or so far, if no test date is set)
+        cut = (next_exam(subject) or {}).get("date") or today()
+        tids = [t for t, v in TOPICS.items() if v["subject"] == subject and (v.get("start") or "") <= cut] \
+            or [t for t, v in TOPICS.items() if v["subject"] == subject]
+    return tids, s
+
+
+def next_exam(subject):
+    ex = sorted((e for e in progress().get("exams", []) if e.get("subject") == subject and e.get("date", "") >= today()),
+                key=lambda e: e["date"])
+    return ex[0] if ex else None
+
+
+def make_mock(subject, mid, o):
+    AGY_PICK.models, AGY_PICK.timeout = MOCK_MODELS, MOCK_TIMEOUT
+    try:
+        tids, _ = mock_topics(subject, o["topics"])
+        exam = next_exam(subject)
+        sample, names = samples_parts(subject)
+        per = max(8_000, min(40_000, 200_000 // max(1, len(tids))))
+        topics_text = "".join(f"\n\n######## TOPIC: {topic_label(t)} ########" + topic_material(t, per) for t in tids)
+        count = (f"exactly {o['count']} questions (numbered 1 to {o['count']}), with marks per question like the real test"
+                 if o["count"] else "the same number of questions and total marks as the real test")
+        whole = not o["topics"]
+        brief = (
+            f"You are a senior NCUK International Foundation Year examiner for {subject}. Write a NEW mock paper of "
+            f"{(exam or {}).get('name') or 'the next ' + subject + ' test'} for a student, as close as possible to the "
+            "real test: same front page, instructions, structure, question styles, mark allocation and mark scheme style.\n\n"
+            "STEP 1. Study the REAL FILES below very carefully (the student's own past papers, exemplars, mock papers, mark "
+            "schemes and the assessment spec; scanned papers are attached as PDFs). If papers for different tests are "
+            "there (End of Semester 1 and final exams), copy the format of the test the student is taking next (named "
+            "above). Note: the front page and instructions; how many questions and marks; how marks are spread across "
+            "topics and questions; how questions are split into parts (a), (b), (i), (ii); the command words (State, "
+            "Define, Calculate, Show that, Explain, Sketch, Determine, Deduce); the data, units and contexts they use; how "
+            "easy the opening parts and how hard the last parts are; and exactly how the mark schemes are written (M1, "
+            "A1, B1, C1 or whatever codes they use, accepted alternatives, ECF notes, units, significant figures).\n\n"
+            "STEP 2. Write the paper.\n"
+            f"- Length: {count}.\n"
+            f"- Topics: {'the whole test: every topic below, spread like the real papers spread them' if whole else 'ONLY these topics (no questions on other topics): ' + '; '.join(topic_label(t) for t in tids)}.\n"
+            f"- Difficulty: {MOCK_DIFF[o['difficulty']]}\n"
+            "- Every question is NEW: never copy a real question. Change the context, the numbers and the wording, but "
+            "write exactly the way the real examiners write. A student who knows the real papers should feel it is a "
+            "real paper.\n"
+            "- Write each question as printed: the stem, then each part on its own line starting with (a), (b), (i)..., "
+            "with that part's marks in square brackets at the end, like [2]. 'marks' is the total of the parts. Give "
+            "data the question needs; don't reprint the formula and data sheet (the real one is provided in the exam).\n"
+            "- Mark scheme for each question, in the real mark schemes' style: every part, every marking point with its "
+            "code, accepted alternatives, the final answer with units and the right significant figures, and ECF notes.\n"
+            "- 'answer': just the final answers of each part, short.\n"
+            "- 'topic': which topic below the question tests.\n"
+            "- title: like the real front page (for example the module code, subject and test name, then '(Mock)'). "
+            "time_minutes: the same minutes per mark as the real test. instructions: the real instructions to "
+            "students, adapted to this paper's question numbers and total marks.\n\n"
+            "STEP 3. Solve every question yourself, fully, before you answer: check it can be solved with the "
+            "information given, the numbers come out sensibly, the marks fit the work, the [n] marks add up, and the mark "
+            "scheme and final answers are right. Fix anything that is off."
+            + FIGURE_RULES + "\nOn a graph, plotted data points are 'marks' with an empty label (the app draws the "
+            "point); label a mark only when the question refers to it by name.")
+        parts = [{"text": brief + "\n\nREAL FILES:"}] + sample + [
+            {"text": "\n\nTHE STUDENT'S COURSE MATERIALS FOR THESE TOPICS (what was taught, their notation, and topic "
+                     "exam questions with mark schemes):" + topics_text}]
+        exam_update(subject, mid, step="Writing the paper")
+        paper = gemini([{"role": "user", "parts": parts}], STYLE, MOCK_SCHEMA, 0.8)
+        writer = getattr(AGY_PICK, "used", None)
+        exam_update(subject, mid, step="A second examiner is checking every question")
+        try:
+            review = (
+                f"You are a second NCUK examiner for {subject}. A colleague wrote the mock paper below (JSON). Check it "
+                "before students sit it, against the REAL FILES (for format, style and mark scheme conventions). For "
+                "every question: re-solve it from scratch; check it is solvable and unambiguous, the science or maths is "
+                "right, the numbers are sensible, the [n] marks in the text add up to 'marks', the marks fit the work, "
+                "the mark scheme is correct and complete in the real style, the final answers are right, it is not a "
+                "copy of a real question, it fits the requested topics and difficulty, and any figure matches the "
+                f"text. Requested: {count}; difficulty {o['difficulty']}; "
+                f"{'the whole test' if whole else 'only ' + '; '.join(topic_label(t) for t in tids)}.\n"
+                "Return the whole paper with every fix made (keep good questions word for word) and list each change "
+                "you made in 'changes' (empty if none)." + FIGURE_RULES)
+            checked = gemini([{"role": "user", "parts": [{"text": review + "\n\nREAL FILES:"}] + sample + [
+                {"text": "\n\nTHE MOCK PAPER TO CHECK:\n" + json.dumps(paper, ensure_ascii=False)}]}],
+                STYLE, MOCK_SCHEMA, 0.2)
+            if len(checked.get("questions", [])) >= max(1, len(paper["questions"]) // 2):
+                paper = checked
+                paper["checked"] = True
+        except GeminiError as e:
+            print(f"mock check failed: {e}", flush=True)
+        qs = with_figures(paper.get("questions", []))
+        for i, q in enumerate(qs, 1):
+            q["n"] = i
+            parts = [int(x) for x in re.findall(r"\[(\d+)\]", q.get("question") or "")]
+            if parts and sum(parts) != q.get("marks"):
+                q["marks"] = sum(parts)                  # the [n] printed on the paper are what the student sees
+        gaps = {q["n"]: ms_gaps(q) for q in qs if ms_gaps(q)}
+        if gaps:                                         # a mark scheme that stops early: have the missing parts written
+            exam_update(subject, mid, step="Completing the mark scheme")
+            try:
+                fix = gemini([{"role": "user", "parts": [{"text": (
+                    f"These NCUK IFY {subject} mock questions have incomplete mark schemes: some parts have no marking "
+                    "points. For each question below, write its COMPLETE mark scheme (every part, in the same style as "
+                    "the parts already written: marking points with codes, accepted alternatives, final answers with "
+                    "units and significant figures, ECF notes), solving each part carefully, and the short final "
+                    "answers of every part.\n\n" + json.dumps(
+                        [{"n": q["n"], "question": q["question"], "marks": q["marks"], "mark_scheme_so_far": q["mark_scheme"],
+                          "missing_parts": gaps[q["n"]]} for q in qs if q["n"] in gaps], ensure_ascii=False))}]}],
+                    STYLE, FIX_SCHEMA, 0.2)
+                for f in fix.get("fixes", []):
+                    q = next((x for x in qs if x["n"] == f.get("n")), None)
+                    if q and f.get("mark_scheme") and len(ms_gaps({**q, "mark_scheme": f["mark_scheme"]})) < len(gaps[q["n"]]):
+                        q.update(mark_scheme=f["mark_scheme"], answer=f.get("answer") or q["answer"])
+            except GeminiError as e:
+                print(f"mock mark scheme fix failed: {e}", flush=True)
+        paper.update(questions=qs, total=sum(int(q.get("marks") or 0) for q in qs),
+                     time_minutes=max(5, int(paper.get("time_minutes") or 0) or 60))
+        exam_update(subject, mid, status="ready", step="", paper=paper, samples=names, model=writer,
+                    topics=[topic_label(t) for t in tids])
+        with LOCK:
+            log_event("exam_mock", None, subject=subject, questions=len(qs))
+    except Exception as e:
+        print(f"mock failed: {type(e).__name__} {e}", flush=True)
+        exam_update(subject, mid, status="error", step="", error=str(e)[:300] or type(e).__name__)
+
+
+def mark_mock(subject, mid, answers, images):
+    AGY_PICK.models, AGY_PICK.timeout = MOCK_MODELS, MOCK_TIMEOUT
+    try:
+        m = next(x for x in exam_load(subject) if x["id"] == mid)
+        paper = m["paper"]
+        ms, _ = samples_parts(subject, only_ms=True, limit=120_000)
+        typed = "\n\n".join(f"--- Question {q['n']} ({q['marks']} marks) ---\n{answers.get(str(q['n'])) or '(nothing typed)'}"
+                            for q in paper["questions"])
+        brief = (
+            f"You are marking a student's NCUK IFY {subject} mock test, strictly and fairly, exactly like a real NCUK "
+            "marker with the mark scheme. Award marks only as the mark scheme allows; give method marks for a correct "
+            "method even after a slip; apply error carried forward; credit valid alternative methods; and follow the "
+            "general marking notes in the real mark schemes below (units, significant figures, ECF, once-per-paper "
+            "deductions). The student answered by typing and/or with photos of their handwritten working (attached; a "
+            "photo can cover several questions, so find each question's working by its number). A question with no "
+            "answer gets 0. Never give more than a question's marks.\n"
+            "For each question: 'score' and 'feedback' (Markdown, short): which marks were earned (with their codes), "
+            "which were lost and exactly why, and what a full-mark answer needed. 'deductions': once-per-paper "
+            "deductions, if the real rules give any. 'summary': 3 to 5 sentences: how it went, the strongest and "
+            "weakest topics, and what to revise first.\n\nTHE PAPER WITH ITS MARK SCHEME:\n"
+            + json.dumps([{k: q.get(k) for k in ("n", "topic", "marks", "question", "mark_scheme", "answer")}
+                          for q in paper["questions"]], ensure_ascii=False)
+            + "\n\nTHE STUDENT'S TYPED ANSWERS:\n" + typed
+            + (f"\n\nPHOTOS OF THE STUDENT'S WORKING: {len(images)} attached." if images else "\n\nNo photos."))
+        parts = [{"text": brief}]
+        for im in images:
+            parts.append({"inlineData": {"mimeType": im.get("mime") or "image/jpeg", "data": im["data"]}})
+        parts += [{"text": "\n\nREAL MARK SCHEMES (for their marking rules):"}] + ms
+        out = gemini([{"role": "user", "parts": parts}], STYLE, MOCK_MARK_SCHEMA, 0.1)
+        got = {int(r.get("n", 0)): r for r in out.get("results", [])}
+        results = []
+        for q in paper["questions"]:
+            r = got.get(q["n"], {})
+            results.append({"n": q["n"], "score": max(0, min(float(r.get("score") or 0), q["marks"])),
+                            "feedback": r.get("feedback") or "Not marked."})
+        ded = [d for d in out.get("deductions") or [] if float(d.get("marks") or 0) > 0]
+        score = max(0.0, sum(r["score"] for r in results) - sum(float(d["marks"]) for d in ded))
+        exam_update(subject, mid, status="marked", step="", result={
+            "results": results, "deductions": ded, "summary": out.get("summary", ""), "score": round(score, 1),
+            "total": paper["total"], "pct": round(100 * score / max(1, paper["total"])),
+            "marked_at": datetime.now().isoformat(timespec="minutes")})
+        with LOCK:
+            log_event("exam_marked", None, subject=subject, pct=round(100 * score / max(1, paper["total"])))
+    except Exception as e:
+        print(f"mock marking failed: {type(e).__name__} {e}", flush=True)
+        exam_update(subject, mid, status="ready", step="", mark_error=str(e)[:300] or type(e).__name__)
+
+
+def exam_subject(b):
+    s = b.get("subject")
+    if s not in CONFIG["subjects"]:
+        raise ValueError("Unknown subject.")
+    return s
+
+
+def api_exam_list(b):
+    s = exam_subject(b)
+    mocks, stale, fixed = exam_load(s), time.time() - 2 * MOCK_TIMEOUT - 300, False
+    out = []
+    for m in mocks:
+        if m["status"] in ("writing", "marking") and m.get("started", 0) < stale:     # the Mac restarted mid-job
+            fixed = True
+            m.update(status="error" if m["status"] == "writing" else "ready", step="",
+                     **({"error": "Interrupted (Study Desk restarted). Write a new one."} if m["status"] == "writing"
+                        else {"mark_error": "Marking was interrupted. Send it again."}))
+        out.append({k: m.get(k) for k in ("id", "created", "status", "step", "error", "mark_error", "options", "topics", "model")}
+                   | {"title": (m.get("paper") or {}).get("title"), "questions": len((m.get("paper") or {}).get("questions", [])),
+                      "total": (m.get("paper") or {}).get("total"), "minutes": (m.get("paper") or {}).get("time_minutes"),
+                      "score": (m.get("result") or {}).get("score"), "pct": (m.get("result") or {}).get("pct")})
+    if fixed:
+        with LOCK:
+            exam_save(s, mocks)
+    texts, scans = exam_samples(s)
+    return {"mocks": out, "samples": [n for n, _ in texts] + [n for n, _ in scans]}
+
+
+def api_exam_get(b):
+    s = exam_subject(b)
+    m = next((x for x in exam_load(s) if x["id"] == b.get("id")), None)
+    if not m:
+        raise ValueError("This mock is gone.")
+    return m
+
+
+def api_exam_generate(b):
+    s = exam_subject(b)
+    if HOSTED:
+        raise GeminiError(MAC_ONLY)
+    o = {"topics": [t for t in b.get("topics") or [] if t in TOPICS][:30],
+         "count": max(0, min(int(b.get("count") or 0), 30)),
+         "difficulty": b.get("difficulty") if b.get("difficulty") in MOCK_DIFF else "real"}
+    with LOCK:
+        mocks = exam_load(s)
+        if sum(m["status"] in ("writing", "marking") for m in mocks) >= 2:
+            raise ValueError("Two mocks are already being written or marked. Wait for one to finish.")
+        mid = uuid.uuid4().hex[:10]
+        mocks.insert(0, {"id": mid, "created": datetime.now().isoformat(timespec="minutes"), "status": "writing",
+                         "step": "Reading your past papers", "options": o, "started": time.time()})
+        exam_save(s, mocks)
+    threading.Thread(target=make_mock, args=(s, mid, o), daemon=True).start()
+    return {"id": mid}
+
+
+def api_exam_mark(b):
+    s = exam_subject(b)
+    if HOSTED:
+        raise GeminiError(MAC_ONLY)
+    answers = {str(k): str(v)[:20_000] for k, v in (b.get("answers") or {}).items()}
+    images = [im for im in (b.get("images") or []) if isinstance(im, dict) and im.get("data")][:15]
+    with LOCK:
+        mocks = exam_load(s)
+        m = next((x for x in mocks if x["id"] == b.get("id")), None)
+        if not m or m["status"] not in ("ready", "marked"):
+            raise ValueError("This mock can't be marked now.")
+        m.update(status="marking", step="Marking your answers", started=time.time(), answers=answers,
+                 photos=len(images), seconds=int(b.get("seconds") or 0), mark_error=None)
+        exam_save(s, mocks)
+    threading.Thread(target=mark_mock, args=(s, m["id"], answers, images), daemon=True).start()
+    return {"ok": True}
+
+
+def api_exam_delete(b):
+    s = exam_subject(b)
+    with LOCK:
+        exam_save(s, [m for m in exam_load(s) if m["id"] != b.get("id")])
+    return {"ok": True}
 
 
 def api_practice_generate(b):
@@ -4910,6 +5620,12 @@ ROUTES = {
     ("GET", "/api/stats"): api_stats,
     ("POST", "/api/chat"): api_chat,
     ("POST", "/api/assistant"): api_assistant,
+    ("POST", "/api/assistant/attach"): api_assistant_attach,
+    ("POST", "/api/exam/list"): api_exam_list,
+    ("POST", "/api/exam/get"): api_exam_get,
+    ("POST", "/api/exam/generate"): api_exam_generate,
+    ("POST", "/api/exam/mark"): api_exam_mark,
+    ("POST", "/api/exam/delete"): api_exam_delete,
     ("POST", "/api/insights"): api_insights,
     ("POST", "/api/practice/generate"): api_practice_generate,
     ("POST", "/api/practice/mark"): api_practice_mark,
@@ -4938,9 +5654,12 @@ MAC_ROUTES = {api_file_view, api_work_save, api_file_open, api_agent, api_compas
               api_handoff_open, api_files_sort, api_files_assign, api_files_check, api_sync_start, api_settings,
               api_class_start, api_class_stop, api_class_redo, api_class_delete, api_setup_name, api_setup_agy,
               api_setup_courses, api_setup_programme, api_setup_done, api_compass_connect, api_update, api_timetable_image,
-              api_compass_push, api_compass_helper, api_onedrive, api_outlook, api_compass_file}
-PASSWORD = os.environ.get("STUDY_PASSWORD", "")
+              api_compass_push, api_compass_helper, api_onedrive, api_outlook, api_compass_file,
+              api_assistant_attach}
+PASSWORD = os.environ.get("STUDY_PASSWORD") or read_env().get("STUDY_PASSWORD", "")
 SESSION_DAYS = 90
+# STUDY_LAN=1 in .env: an iPad or another computer on the same Wi-Fi can open the full Mac version, after the password
+LAN = not HOSTED and (os.environ.get("STUDY_LAN") or read_env().get("STUDY_LAN")) == "1" and len(PASSWORD) >= 12
 LOGIN_PAGE = b"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Study Desk</title>
 <meta name="theme-color" content="#111214"><style>
@@ -4990,8 +5709,14 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 120                                 # a stalled upload can't hold a thread forever
     OK_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 
+    def lan(self):
+        """A request from another device on the Wi-Fi (decided by its address, never by headers it can fake)."""
+        return not HOSTED and self.client_address[0] not in ("127.0.0.1", "::1")
+
     def foreign(self):
         origin = self.headers.get("Origin")
+        if self.lan():                            # signed in by cookie below; only refuse other sites' pages
+            return origin is not None and origin != f"http://{self.headers.get('Host', '')}"
         if HOSTED:                                # Vercel only routes its own domains here; refuse other sites' pages
             return origin is not None and origin != f"https://{self.headers.get('Host', '')}"
         if origin and origin.startswith("chrome-extension://") and self.path.split("?")[0] in ("/api/compass/want", "/api/compass/push", "/api/compass/file"):
@@ -5001,10 +5726,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def gate(self, method):
         """Phone version only: True if this request has been answered (sign-in page, refusal)."""
-        if not HOSTED:
+        if not HOSTED and not self.lan():
             return False
+        if not HOSTED and not LAN:
+            self.send(403, b"forbidden", "text/plain")
+            return True
         path = self.path.split("?")[0]
-        if not cloud.on() or len(PASSWORD) < 12:
+        if HOSTED and (not cloud.on() or len(PASSWORD) < 12):
             self.send(503, b"Study Desk isn't set up here yet: it needs SUPABASE_URL, SUPABASE_SERVICE_KEY "
                            b"and STUDY_PASSWORD (12+ characters) in the Vercel project settings.", "text/plain")
             return True
@@ -5022,7 +5750,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(401, {"error": "Wrong password."})
                 return True
             self.send(200, {"ok": True}, extra={"Set-Cookie": f"sd={make_session()}; Path=/; Max-Age={SESSION_DAYS * 86400}; "
-                                                              "HttpOnly; Secure; SameSite=Lax"})
+                                                              "HttpOnly; SameSite=Lax" + ("; Secure" if HOSTED else "")})
             return True
         if not session_ok(self.headers.get("Cookie")):
             if path.startswith("/api/"):
@@ -5030,7 +5758,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send(302, b"", "text/plain", {"Location": "/login"})
             return True
-        if path in ("/api/class/chunk", "/api/class/upload", "/file", "/work.docx") or ROUTES.get((method, path)) in MAC_ROUTES:
+        if HOSTED and (path in ("/api/class/chunk", "/api/class/upload", "/file", "/work.docx") or ROUTES.get((method, path)) in MAC_ROUTES):
             self.send(503, {"error": MAC_ONLY.replace(" The phone version doesn't make anything new with AI.", "")})
             return True
         return False
@@ -5143,4 +5871,6 @@ if __name__ == "__main__":
     threading.Thread(target=plan_loop, daemon=True).start()
     _quiet(ensure_helper)                         # an update brings a new helper: put it where Chrome loads it from
     _quiet(class_resume)                          # one bad recording file must not stop the server from starting
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    if LAN:
+        print(f"Also open on this Wi-Fi: http://{socket.gethostname().removesuffix('.local')}.local:{PORT} (password needed)")
+    ThreadingHTTPServer(("0.0.0.0" if LAN else "127.0.0.1", PORT), Handler).serve_forever()

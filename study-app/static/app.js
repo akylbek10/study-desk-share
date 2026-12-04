@@ -24,8 +24,14 @@ const ICON_PATHS = {
   send: '<path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5z"/>',
   camera: '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h2l1.6-2.2h5.8L16.5 6h2A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><circle cx="12" cy="13" r="3.5"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  clip: '<path d="M20.5 11.5 12 20a5 5 0 0 1-7-7l8.5-8.5a3.5 3.5 0 0 1 5 5L10 18a2 2 0 0 1-3-3l8-8"/>',
+  maximize: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
+  minimize: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
   refresh: '<path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v4.5h-4.5"/>',
   chevronLeft: '<path d="m15 18-6-6 6-6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  pencil: '<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4zM13.5 6.5l4 4"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
   chevronRight: '<path d="m9 18 6-6-6-6"/>',
   file: '<path d="M14 2.5H6.5A2 2 0 0 0 4.5 4.5v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z"/><path d="M14 2.5V8h5.5M8.5 13h7M8.5 17h5"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
@@ -123,16 +129,17 @@ function katexSafe(tex) {
 // Markdown + LaTeX: take maths out first so Markdown can't mangle it. inline: one line, no <p> (titles).
 function md(text, inline) {
   const maths = [];
-  const hold = (tex, display) => { maths.push({ tex, display }); return `@@M${maths.length - 1}@@`; };
-  const s = fixTex(String(text || ""))
+  const hold = (tex, display) => { maths.push({ tex: tex.replace(/@@D@@/g, "\\$"), display }); return `@@M${maths.length - 1}@@`; };
+  const s = fixTex(String(text || "").replace(/(?<!\\)\\\$/g, "@@D@@"))    // "\$30" is a money sign, not maths
     .replace(/\$\$([\s\S]+?)\$\$/g, (_, t) => hold(t, true))
     .replace(/\\\[([\s\S]+?)\\\]/g, (_, t) => hold(t, true))
     .replace(/\\\(([\s\S]+?)\\\)/g, (_, t) => hold(t, false))
-    .replace(/(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\d)/g, (_, pre, t) => pre + hold(t, false));
+    // inline $...$, never stretching over a formula already taken out (that left "@@M0@@" on the page)
+    .replace(/(^|[^\\$])\$((?!@@M)[^\s$](?:(?:(?!@@M)[^$\n])*?[^\s$])?)\$(?!\d)/g, (_, pre, t) => pre + hold(t, false));
   return DOMPurify.sanitize(inline ? marked.parseInline(s) : marked.parse(s, { breaks: true })).replace(/@@M(\d+)@@/g, (_, i) => {
     const m = maths[+i];
     try { return katex.renderToString(katexSafe(m.tex), { displayMode: m.display, throwOnError: false }); } catch { return esc(m.tex); }
-  });
+  }).replace(/@@D@@/g, () => "$");
 }
 const mdi = text => md(text, true);   // a title or one-line summary that may hold maths
 // Where HTML can't go (top bar, tab title, tooltips): "$30^\circ$" -> "30°", "\frac{1}{2}" -> "1/2".
@@ -356,9 +363,11 @@ function renderSubjects() {
     }).join("")}</div>`;
 }
 
-function renderSubject(name) {
+function renderSubject(name, tab, mockId) {
   const s = S.subjects.find(x => x.name === name);
   if (!s) return renderSubjects();
+  const exams = s.kind === "maths" || s.kind === "science";       // mock tests: maths and science papers for now
+  if (tab !== "exam" || !exams) tab = "topics";
   setNav("subject:" + name, name);
   const f = subjectFacts(s);
   const exam = S.exams.filter(e => e.subject === name && e.date >= S.today).sort((a, b) => a.date.localeCompare(b.date))[0];
@@ -369,6 +378,9 @@ function renderSubject(name) {
       <p class="sub">${f.tt.length} of ${s.topics.length} ${esc(S.term?.name || "")} topics taught.${f.avg ? ` Average confidence ${f.avg}/5 across ${plural(f.rated.length, "rated topic")}.` : " No topics rated yet."}${exam ? ` ${esc(exam.name)} ${relDay(exam.date)}.` : ""}</p>
     </div></div>
     ${keyNotice()}
+    ${exams ? `<nav class="tabs" aria-label="Subject sections">${[["topics", "Topics", "layers", ""], ["exam", "Exam prep", "target", "/exam"]].map(([k, l, ic, path]) =>
+      `<a href="#/subject/${encodeURIComponent(name)}${path}" ${k === tab ? 'aria-current="page"' : ""}>${icon(ic)}${l}</a>`).join("")}</nav>` : ""}
+    ${tab === "exam" ? `<div id="pane"></div>` : `
     ${fileSearchHTML("sf-q", `Search ${name} files by name or by words inside them`)}
     <div id="sf-found" class="section" hidden></div>
     <div class="table-wrap" id="sf-table"><table>
@@ -382,9 +394,215 @@ function renderSubject(name) {
           <td class="num">${t.accuracy != null ? `${t.accuracy}%<div class="small faint">${plural(t.attempts, "answer")}</div>` : `<span class="faint">None yet</span>`}</td>
           <td class="num">${t.cards ? `${t.cards}${t.due ? `<div class="small" style="color:var(--pen)">${t.due} due</div>` : ""}` : `<span class="faint">0</span>`}</td>
           <td>${t.last ? esc(relDay(t.last)) : `<span class="faint">Never</span>`}</td>
-        </tr>`).join("")}</tbody></table></div>`;
+        </tr>`).join("")}</tbody></table></div>`}`;
+  if (tab === "exam") return mockId ? renderMock(s, mockId) : paneExam(s);
   $$("tr.link", view).forEach(tr => tr.addEventListener("click", e => { if (!e.target.closest("a")) location.hash = tr.dataset.href; }));
   wireFileSearch("sf-q", { subject: name }, $("#sf-found"), show => { $("#sf-table").hidden = !show; });
+}
+
+/* =====================================================================
+   EXAM PREP: mock tests written like the real papers, marked against their mark scheme
+   ===================================================================== */
+const MOCK_DIFF = { easier: "Easier than the real test", real: "Like the real test", harder: "Harder (for top marks)" };
+const examPoll = { timer: 0 };
+function examPollLater(hash, fn) {                       // redraw while a mock is being written or marked
+  clearTimeout(examPoll.timer);
+  examPoll.timer = setTimeout(() => { if (location.hash === hash) fn(); }, 5000);
+}
+async function paneExam(s) {
+  const hash = location.hash, pane = $("#pane");
+  let data;
+  try { data = await api("/api/exam/list", { subject: s.name }); }
+  catch (err) { pane.innerHTML = `<div class="rows empty"><h3>Couldn't load your mocks</h3><p>${esc(err.message)}</p></div>`; return; }
+  if (location.hash !== hash) return;
+  const opts = store.get("exam:opts:" + s.name, { whole: true, topics: [], count: 0, difficulty: "real" });
+  const pick = new Set(opts.topics);
+  const n = data.samples.length;
+  pane.innerHTML = `
+    <section class="panel exam-new">
+      <h2 class="exam-h">New mock test</h2>
+      <p class="muted small">Written like your real ${esc(s.name)} papers: same layout, question styles, marks and mark scheme. ${n
+        ? `<details class="exam-src"><summary>Modelled on ${plural(n, "file")} of real papers and mark schemes</summary><ul>${data.samples.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details>`
+        : "No past papers found in your files yet, so it will follow the syllabus."}</p>
+      <fieldset class="exam-field"><legend>Topics</legend>
+        <div class="seg-row" role="radiogroup">
+          <label class="radio"><input type="radio" name="scope" value="whole" ${opts.whole ? "checked" : ""}> Whole test (topics mixed)</label>
+          <label class="radio"><input type="radio" name="scope" value="pick" ${opts.whole ? "" : "checked"}> Only the topics I choose</label>
+        </div>
+        <div class="topic-picks" ${opts.whole ? "hidden" : ""}>${s.topics.map(t => `
+          <label class="pick"><input type="checkbox" value="${t.id}" ${pick.has(t.id) ? "checked" : ""}><span>${esc(t.name)}${t.code ? ` <span class="faint">${esc(t.code)}</span>` : ""}</span></label>`).join("")}</div>
+      </fieldset>
+      <div class="exam-row">
+        <label class="exam-field"><span class="lbl">Questions</span>
+          <select id="ex-count"><option value="0">Like the real test</option>${[3, 5, 8, 10, 12, 15, 20, 25].map(k => `<option value="${k}" ${opts.count === k ? "selected" : ""}>${k} questions</option>`).join("")}</select></label>
+        <label class="exam-field"><span class="lbl">Difficulty</span>
+          <select id="ex-diff">${Object.entries(MOCK_DIFF).map(([k, l]) => `<option value="${k}" ${opts.difficulty === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <button class="btn primary" id="ex-go" type="button">${icon("sparkles")}Write mock test</button>
+      </div>
+      <p class="faint small">Takes about 5 to 15 minutes: Gemini 4 Hydrogen writes it, then checks every question a second time. You can leave this page meanwhile.</p>
+    </section>
+    <section class="section">
+      <h2 class="exam-h">Your mock tests</h2>
+      ${data.mocks.length ? `<div class="rows">${data.mocks.map(m => mockRowHTML(s, m)).join("")}</div>`
+        : `<div class="rows empty"><h3>No mock tests yet</h3><p>Write one above. You answer in the app (typing or photos of your written working), then it is marked like the real test.</p></div>`}
+    </section>`;
+  if (location.hash !== hash) return;
+  if (data.mocks.length) $$("[data-select-row]", pane).forEach(r => r.addEventListener("click", e => { if (!e.target.closest("button, a")) location.hash = r.dataset.selectRow; }));
+  const remember = () => {
+    const o = { whole: $("input[name=scope]:checked", pane).value === "whole", topics: $$(".topic-picks input:checked", pane).map(x => x.value),
+      count: +$("#ex-count").value, difficulty: $("#ex-diff").value };
+    store.set("exam:opts:" + s.name, o); return o;
+  };
+  pane.addEventListener("change", e => {
+    if (e.target.name === "scope") $(".topic-picks", pane).hidden = e.target.value === "whole";
+    remember();
+  });
+  $("#ex-go").onclick = async e => {
+    const o = remember();
+    if (!o.whole && !o.topics.length) { toast("Choose at least one topic."); return; }
+    const b = e.currentTarget; busy(b, true, "Starting");
+    try { await api("/api/exam/generate", { subject: s.name, topics: o.whole ? [] : o.topics, count: o.count, difficulty: o.difficulty }); toast("Writing your mock test. It shows below."); }
+    catch (err) { toast(err.message); }
+    busy(b, false); paneExam(s);
+  };
+  pane.addEventListener("click", async e => {
+    const d = e.target.closest("[data-del]"); if (!d) return;
+    if (!confirm("Delete this mock test and its marks?")) return;
+    try { await api("/api/exam/delete", { subject: s.name, id: d.dataset.del }); paneExam(s); } catch (err) { toast(err.message); }
+  });
+  if (data.mocks.some(m => m.status === "writing" || m.status === "marking")) examPollLater(hash, () => paneExam(s));
+}
+function mockRowHTML(s, m) {
+  const o = m.options || {}, href = `#/subject/${encodeURIComponent(s.name)}/exam/${m.id}`;
+  const what = [o.topics?.length ? (m.topics?.length ? m.topics.map(t => t.replace(/^[^:]+:\s*/, "").replace(/\s*\(.*\)$/, "")).join(", ") : plural(o.topics.length, "topic")) : "Whole test",
+    MOCK_DIFF[o.difficulty] || "", m.questions ? `${plural(m.questions, "question")}, ${m.total} marks, ${m.minutes} min` : ""].filter(Boolean);
+  const side = m.status === "writing" ? `<span class="tag soon"><span class="spinner" aria-hidden="true"></span>${esc(m.step || "Writing")}</span>`
+    : m.status === "marking" ? `<span class="tag soon"><span class="spinner" aria-hidden="true"></span>Marking</span>`
+    : m.status === "error" ? `<span class="tag bad">Failed</span>`
+    : m.status === "marked" ? `<span class="tag ${m.pct >= 70 ? "good" : m.pct >= 40 ? "soon" : "bad"}">${m.score} / ${m.total} (${m.pct}%)</span>`
+    : `<span class="tag due">Not done yet</span>`;
+  return `<div class="row-link" ${m.status === "error" || m.status === "writing" ? "" : `data-select-row="${href}" role="link" tabindex="0"`}>
+    <div class="row-title"><span>${m.status === "error" || m.status === "writing" ? esc(m.title || "Mock test") : `<a href="${href}">${esc(m.title || "Mock test")}</a>`}</span></div>
+    <div class="row-meta"><span>${esc(fmtDay(m.created.slice(0, 10), { day: "numeric", month: "short" }))} ${esc(m.created.slice(11, 16))}</span><span>${esc(what.join(" · "))}</span>${
+      m.status === "error" ? `<span class="bad-text">${esc(m.error || "")}</span>` : ""}</div>
+    <div class="row-side">${side}<button class="icon-btn" type="button" data-del="${m.id}" aria-label="Delete this mock test" title="Delete">${icon("trash")}</button></div>
+  </div>`;
+}
+
+// photos for marking: made smaller first so a dozen pages still send quickly
+function shrinkImage(file, max = 2000) {
+  return new Promise((res, rej) => {
+    if (!file.type.startsWith("image/")) return rej(new Error(`${file.name} is not a photo.`));
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement("canvas");
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      const d = c.toDataURL("image/jpeg", .85);
+      res({ name: file.name, mime: "image/jpeg", data: d.split(",")[1], url: d });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error(`Couldn't open ${file.name}.`)); };
+    img.src = url;
+  });
+}
+const examPhotos = {};          // mock id -> photos not sent yet (kept while the app is open)
+
+async function renderMock(s, id) {
+  const hash = location.hash, pane = $("#pane");
+  let m;
+  try { m = await api("/api/exam/get", { subject: s.name, id }); }
+  catch (err) { pane.innerHTML = `<div class="rows empty"><h3>Couldn't open this mock test</h3><p>${esc(err.message)}</p><p><a href="#/subject/${encodeURIComponent(s.name)}/exam">Back to exam prep</a></p></div>`; return; }
+  if (location.hash !== hash) return;
+  if (m.status === "writing") { pane.innerHTML = `<div class="rows empty"><h3><span class="spinner" aria-hidden="true"></span> ${esc(m.step || "Writing")}</h3><p>Still being written. This page updates by itself.</p></div>`; return examPollLater(hash, () => renderMock(s, id)); }
+  if (m.status === "error" || !m.paper) { pane.innerHTML = `<div class="rows empty"><h3>This mock test failed</h3><p>${esc(m.error || "")}</p></div>`; return; }
+  const p = m.paper, r = m.result, marked = m.status === "marked" && r, marking = m.status === "marking";
+  const akey = `exam:${id}:answers`, tkey = `exam:${id}:start`;
+  const answers = store.get(akey, null) || { ...(m.answers || {}) };
+  const photos = examPhotos[id] || (examPhotos[id] = []);
+  const res = Object.fromEntries((r?.results || []).map(x => [x.n, x]));
+  const back = `#/subject/${encodeURIComponent(s.name)}/exam`;
+  pane.innerHTML = `
+    <a class="crumb" href="${back}">${icon("chevronLeft")}All mock tests</a>
+    <section class="panel paper-head">
+      <h2 class="paper-title">${esc(p.title)}</h2>
+      <div class="paper-facts"><span>${icon("clock")}${p.time_minutes} minutes</span><span>${plural(p.questions.length, "question")}</span><span>${p.total} marks</span>${
+        p.checked ? `<span class="good-text">${icon("check")}Checked by a second examiner${p.changes?.length ? ` (${p.changes.length} fix${p.changes.length === 1 ? "" : "es"})` : ""}</span>` : ""}</div>
+      <div class="md paper-instr">${md(p.instructions || "")}</div>
+      ${marked ? `<div class="mark-result ${r.pct >= 70 ? "good" : r.pct >= 40 ? "mid" : "bad"}">
+          <div class="score">${r.score}<span class="of"> / ${r.total} marks · ${r.pct}%</span></div>
+          ${m.seconds ? `<p class="small muted">Time used: ${Math.round(m.seconds / 60)} of ${p.time_minutes} minutes${m.photos ? ` · ${plural(m.photos, "photo")} of working` : ""}</p>` : ""}
+          <div class="md">${md(r.summary || "")}</div>
+          ${r.deductions?.length ? `<div class="md small">${md(r.deductions.map(d => `- **−${d.marks}** ${d.reason}`).join("\n"))}</div>` : ""}
+        </div>`
+      : marking ? `<div class="notice">${icon("info")}<div><b><span class="spinner" aria-hidden="true"></span> Marking your answers</b><br>Usually a few minutes. You can leave this page.</div></div>`
+      : `${m.mark_error ? `<div class="notice">${icon("info")}<div><b>Marking didn't finish.</b> ${esc(m.mark_error)}</div></div>` : ""}
+         <div class="timer-row"><span class="timer" id="timer" aria-live="off"></span><button class="btn sm" id="t-start" type="button">${icon("clock")}Start the clock</button></div>`}
+    </section>
+    ${p.questions.map(q => { const x = res[q.n]; return `
+      <article class="question" data-n="${q.n}">
+        <div class="q-top"><span class="q-num">Question ${q.n}</span><span class="marks">${x ? `<b>${x.score}</b> / ` : ""}${plural(q.marks, "mark")}</span></div>
+        <div class="md">${md(String(q.question || "").replace(/\n(?=[ \t]*\([a-hivx]+\))/g, "\n\n"))}</div>
+        ${figureHTML(q.figure)}
+        ${marked ? `${answers[q.n] ? `<details><summary>Your typed answer</summary><div class="md">${md(answers[q.n])}</div></details>` : ""}
+            <div class="mark-result ${x && x.score / q.marks >= .7 ? "good" : x && x.score / q.marks >= .4 ? "mid" : "bad"}"><div class="md">${md(x?.feedback || "")}</div></div>
+            <details><summary>Mark scheme</summary><div class="md">${md(q.mark_scheme)}</div></details>`
+        : `<div class="answer-area"><label class="sr" for="a-${q.n}">Answer to question ${q.n}</label>
+            <textarea class="ans" id="a-${q.n}" data-n="${q.n}" placeholder="Type your answer and working (or answer on paper and add photos below)" ${marking ? "disabled" : ""}>${esc(answers[q.n] || "")}</textarea></div>
+           <details class="ms-peek" hidden><summary>Mark scheme</summary><div class="md">${md(q.mark_scheme)}</div></details>`}
+        <div class="q-source">${esc(q.topic || "")}</div>
+      </article>`; }).join("")}
+    ${marked ? `<div class="exam-end"><a class="btn" href="${back}">Back to mock tests</a></div>` : marking ? "" : `
+    <section class="panel exam-submit">
+      <h3>Written on paper?</h3>
+      <p class="muted small">Add photos of your working, like handing in the answer booklet. Write the question number next to each answer.</p>
+      <div class="photo-list" id="photos"></div>
+      <div class="exam-row">
+        <label class="btn">${icon("camera")}Add photos<input type="file" accept="image/*" multiple id="ph-in" hidden></label>
+        <span class="grow"></span>
+        <button class="btn quiet" id="ms-all" type="button">Check it myself</button>
+        <button class="btn primary" id="finish" type="button">${icon("check")}Finish and mark</button>
+      </div>
+    </section>`}`;
+  if (marking) return examPollLater(hash, () => renderMock(s, id));
+  if (marked) return;
+  // answers are kept as you type
+  pane.addEventListener("input", e => { if (e.target.matches(".ans")) { answers[e.target.dataset.n] = e.target.value; store.set(akey, answers); } });
+  const drawPhotos = () => {
+    $("#photos").innerHTML = photos.map((ph, i) => `<figure class="photo"><img src="${ph.url}" alt="Photo ${i + 1} of your working"><button class="icon-btn" type="button" data-rm="${i}" aria-label="Remove photo ${i + 1}">${icon("x")}</button></figure>`).join("");
+  };
+  drawPhotos();
+  $("#ph-in").onchange = async e => {
+    for (const f of e.target.files) { if (photos.length >= 15) { toast("Up to 15 photos."); break; } try { photos.push(await shrinkImage(f)); } catch (err) { toast(err.message); } }
+    e.target.value = ""; drawPhotos();
+  };
+  $("#photos").onclick = e => { const b = e.target.closest("[data-rm]"); if (b) { photos.splice(+b.dataset.rm, 1); drawPhotos(); } };
+  // the clock counts down from the real time allowed
+  const tick = () => {
+    const t0 = store.get(tkey, 0), el = $("#timer"); if (!el) return;
+    if (!t0) { el.textContent = `${p.time_minutes}:00`; return; }
+    const left = p.time_minutes * 60 - Math.floor((Date.now() - t0) / 1000), a = Math.abs(left);
+    el.textContent = `${left < 0 ? "Over by " : ""}${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")}`;
+    el.classList.toggle("over", left < 0); $("#t-start").hidden = true;
+    if (location.hash === hash) setTimeout(tick, 1000);
+  };
+  tick();
+  $("#t-start").onclick = () => { store.set(tkey, Date.now()); tick(); };
+  $("#ms-all").onclick = () => {
+    if (!confirm("Show every mark scheme? Use this to check the test yourself instead of having it marked.")) return;
+    $$(".ms-peek", pane).forEach(d => { d.hidden = false; d.open = true; });
+  };
+  $("#finish").onclick = async e => {
+    const typed = Object.values(answers).filter(v => v && v.trim()).length;
+    if (!typed && !photos.length) { toast("Type some answers or add photos of your working first."); return; }
+    if (!confirm(`Finish and mark? ${typed} of ${p.questions.length} questions typed${photos.length ? `, ${plural(photos.length, "photo")}` : ""}.`)) return;
+    const b = e.currentTarget; busy(b, true, "Sending");
+    const t0 = store.get(tkey, 0);
+    try {
+      await api("/api/exam/mark", { subject: s.name, id, answers, seconds: t0 ? Math.round((Date.now() - t0) / 1000) : 0,
+        images: photos.map(({ name, mime, data }) => ({ name, mime, data })) });
+      delete examPhotos[id]; renderMock(s, id);
+    } catch (err) { toast(err.message); busy(b, false); }
+  };
 }
 
 /* =====================================================================
@@ -436,11 +654,22 @@ const FOLLOW_UPS = {
   problem: ["Give me a hint", "Show the next step", "Show the full solution"],
   explain: ["Explain it more simply", "Show another example", "Give me a problem to try", "Make it harder"],
 };
-function chatHTML(msgs, photo = true) {
+// under an assistant answer: which of the student's links it could open and read
+function linksReadHTML(links) {
+  const ok = links.filter(l => l.ok).length;
+  const safe = u => /^https?:\/\//i.test(u) ? u : "#";
+  return `<details class="msg-read"><summary>${icon("external")}Read ${ok === links.length ? plural(ok, "link") : `${ok} of ${plural(links.length, "link")}`}</summary><ul>${
+    links.map(l => `<li><a href="${esc(safe(l.url))}" target="_blank" rel="noopener noreferrer">${esc(l.title || l.url)}</a>${
+      l.ok ? "" : ` <span class="link-bad">couldn't open: ${esc(l.error || "unknown reason")}</span>`}</li>`).join("")}</ul></details>`;
+}
+function chatHTML(msgs, photo = true, edit = false) {
   const last = msgs[msgs.length - 1];
-  return msgs.map(m => m.role === "user"
-    ? `<div class="msg user">${esc(m.text)}${m.hadImage ? `<div class="att">${icon("camera")}Photo attached</div>` : ""}</div>`
-    : `<div class="msg model md">${msgBodyHTML(m)}${
+  return msgs.map((m, i) => m.role === "user"
+    ? `<div class="msg user" data-n="${i}">${esc(m.text)}${m.hadImage ? `<div class="att">${icon("camera")}Photo attached</div>` : ""}${
+        m.files?.length ? `<div class="atts">${m.files.map(f => `<span class="att">${icon(f.kind === "image" ? "camera" : "file")}${esc(f.name)}</span>`).join("")}</div>` : ""}</div>${
+        edit ? `<div class="msg-tools"><button type="button" class="msg-edit" data-edit="${i}" aria-label="Edit this message and ask again" title="Edit and ask again">${icon("pencil")}Edit</button></div>` : ""}`
+    : `<div class="msg model md">${msgBodyHTML(m)}${m.read?.length ? `<details class="msg-read"><summary>${icon("file")}Read ${plural(m.read.length, "course file")}</summary><ul>${
+        m.read.map(n => `<li>${esc(n)}</li>`).join("")}</ul></details>` : ""}${m.links?.length ? linksReadHTML(m.links) : ""}${
         m.checked || m.card ? `<div class="msg-notes">${m.checked ? `<span>${icon("check")}Double-checked</span>` : ""}${m.card ? `<span>${icon("cards")}Your mistake was saved as a flashcard</span>` : ""}</div>` : ""}</div>${
         m === last ? `<div class="chips follow">${(m.problem ? FOLLOW_UPS.problem : FOLLOW_UPS.explain).map(q => `<button class="chip" type="button">${q}</button>`).join("")}${photo ? `<button class="chip" type="button" data-photo>${icon("camera")}Check my solution (photo)</button>` : ""}</div>` : ""}`).join("");
 }
@@ -1013,47 +1242,233 @@ function paletteCard(id, p, selected) {
 /* =====================================================================
    ASSISTANT (global, Gemini)
    ===================================================================== */
-const AS = { open: false, msgs: store.get("assistant:chat", []) };
+/* Separate chats: one general, one per subject, one per topic. Keys: "general", "s:<subject name>", "t:<topic id>" */
+const AS = { open: false, wide: store.get("assistant:wide", false), key: "general", msgs: [], files: [] };
 const asEl = $("#assistant"), asBody = $("#as-body"), asInput = $("#as-input");
+const chatKey = k => `assistant:chat:${k}`;
+const customChats = () => store.get("assistant:custom", []);     // chats you made and named yourself: [{ id, name, at }]
+if (store.get("assistant:chat", []).length && !store.get(chatKey("general"), []).length) store.set(chatKey("general"), store.get("assistant:chat", []));
+try { localStorage.removeItem("assistant:chat"); } catch { /* fine */ }   // the old single chat now lives in General
+function chatInfo(k) {
+  if (k.startsWith("c:")) { const c = customChats().find(x => x.id === k.slice(2)); return c && { name: c.name, custom: c }; }
+  if (k.startsWith("t:")) { const t = topicById(k.slice(2)); return t && { subject: t.subject, name: t.name, topic: t }; }
+  if (k.startsWith("s:")) { const s = S.subjects.find(x => x.name === k.slice(2)); return s && { subject: s.name, name: "Whole subject", subj: s }; }
+  return { name: "General" };
+}
+function asUse(k) {
+  if (!chatInfo(k)) k = "general";
+  AS.key = k; AS.msgs = store.get(chatKey(k), []); store.set("assistant:last", k);
+  const c = chatInfo(k);
+  $("#as-chat").innerHTML = `${c.subject ? `<span class="swatch" style="background:${subjColor(c.subject)}"></span>` : icon(c.custom ? "chat" : "sparkles")}<span class="nm">${
+    c.subject ? `${esc(SHORT[c.subject] || c.subject)} › ` : ""}<b>${esc(c.name)}</b></span>${icon("chevronDown")}`;
+  asListsDraw();
+  if (AS.open) asDraw();
+}
+// a chat you made yourself stays open; otherwise the chat follows the page (topic page: that topic's chat)
+const asKeyForPage = () => AS.key.startsWith("c:") ? AS.key : current.topic && topicById(current.topic) ? `t:${current.topic}`
+  : current.page === "subject" && current.a ? `s:${current.a}` : AS.key;
+/* the list of chats: in the menu (side panel) and in the left sidebar (full window) */
+function asListHTML() {
+  const n = k => Math.ceil(store.get(chatKey(k), []).length / 2);
+  const row = (k, label, cls = "") => { const c = n(k);
+    return `<div class="as-chat-row ${cls}${k === AS.key ? " on" : ""}" data-k="${esc(k)}" role="menuitem" tabindex="0"><span class="nm">${label}</span>${
+      c ? `<span class="n" title="${plural(c, "question")}">${c}</span>` : ""}${k.startsWith("c:") ? `<span class="row-acts"><button type="button" class="row-act" data-act="rename" aria-label="Rename this chat" title="Rename">${icon("pencil")}</button><button type="button" class="row-act" data-act="delete" aria-label="Delete this chat" title="Delete">${icon("trash")}</button></span>` : ""}</div>`; };
+  const mine = customChats().sort((a, b) => b.at - a.at);
+  return `<button type="button" class="as-new" data-act="new">${icon("plus")}New chat</button>`
+    + (mine.length ? `<div class="as-chat-group">My chats</div>${mine.map(c => row(`c:${c.id}`, `${icon("chat")}${esc(c.name)}`)).join("")}` : "")
+    + `<div class="as-chat-group">Study Desk</div>${row("general", `${icon("sparkles")}General`)}` + S.subjects.map(s =>
+    `<div class="as-chat-group"><span class="swatch" style="background:${subjColor(s.name)}"></span>${esc(s.name)}</div>`
+    + row(`s:${s.name}`, "Whole subject") + s.topics.map(t => row(`t:${t.id}`, esc(t.name), "sub")).join("")).join("");
+}
+function asListsDraw() {
+  const side = $("#as-side"), top = side.scrollTop;
+  side.innerHTML = `<div class="as-side-head">Chats</div>` + asListHTML(); side.scrollTop = top;
+  if (!$("#as-chats").hidden) $("#as-chats").innerHTML = asListHTML();
+}
+function asChatsToggle(open) {
+  const menu = $("#as-chats"), btn = $("#as-chat");
+  menu.hidden = !open; btn.setAttribute("aria-expanded", open);
+  if (!open) return;
+  menu.innerHTML = asListHTML();
+  Object.assign(menu.style, { top: `${btn.offsetTop + btn.offsetHeight + 4}px`, left: `${btn.offsetLeft}px`, width: `${btn.offsetWidth}px` });
+  ($(".as-chat-row.on", menu) || menu.firstElementChild).scrollIntoView({ block: "center" });
+}
+// new chat / rename: the button or row turns into a name field (Enter saves, Esc cancels)
+function asNameEdit(k, box) {
+  const target = k ? $$(".as-chat-row", box).find(r => r.dataset.k === k) : $(".as-new", box);
+  if (!target) return;
+  const inp = document.createElement("input");
+  Object.assign(inp, { className: "as-name", value: k ? chatInfo(k).name : "", placeholder: "Name this chat", maxLength: 60 });
+  inp.setAttribute("aria-label", "Chat name");
+  target.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = save => {
+    if (done) return; done = true;
+    const name = inp.value.trim(), list = customChats();
+    if (save && k) { const c = list.find(x => `c:${x.id}` === k); if (c && name) { c.name = name; store.set("assistant:custom", list); } }
+    if (save && !k) {
+      const id = Date.now().toString(36);
+      list.push({ id, name: name || "New chat", at: Date.now() }); store.set("assistant:custom", list);
+      asChatsToggle(false); asUse(`c:${id}`); asInput.focus(); return;
+    }
+    asUse(AS.key);                                 // redraw the names
+  };
+  inp.onkeydown = e => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
+  };
+  inp.onblur = () => finish(!!k || !!inp.value.trim());   // clicking away from an empty new name: nothing is made
+}
+function asDelete(k) {
+  const c = chatInfo(k); if (!c?.custom) return;
+  if (!confirm(`Delete the chat "${c.name}"? Its messages will be gone.`)) return;
+  store.set("assistant:custom", customChats().filter(x => `c:${x.id}` !== k));
+  try { localStorage.removeItem(chatKey(k)); } catch { /* fine */ }
+  asUse(AS.key === k ? "general" : AS.key);
+}
+function asListClick(e) {
+  if (e.target.closest("input")) return;
+  const act = e.target.closest("[data-act]")?.dataset.act, row = e.target.closest(".as-chat-row");
+  if (act === "new") return asNameEdit(null, e.currentTarget);
+  if (act === "rename") return asNameEdit(row.dataset.k, e.currentTarget);
+  if (act === "delete") return asDelete(row.dataset.k);
+  if (row) { asChatsToggle(false); asUse(row.dataset.k); asInput.focus(); }
+}
 function asDraw() {
-  const t = current.topic ? topicById(current.topic) : null;
-  $("#as-context").innerHTML = t ? `${icon("file")}Also reading your ${esc(t.name)} files` : "";
-  asBody.innerHTML = AS.msgs.length ? chatHTML(AS.msgs, false) : `
-    <div class="chat-empty"><h3>What can I help with?</h3>
-    <p class="muted small" style="margin-bottom:14px">I can see your topics, exam dates, confidence ratings, practice marks and flashcards.</p>
-    <div class="chips" style="flex-direction:column;align-items:stretch">${["What should I study today?", "Make me a revision plan until my exams", "Which topics am I weakest in?",
-      ...S.subjects.slice(0, 2).map(s => s.kind === "english" ? `How does the ${s.short} writing exam work?` : `What is on the ${s.short} end of semester exam?`)].map(q => `<button class="chip" type="button">${q}</button>`).join("")}</div></div>`;
+  const c = chatInfo(AS.key);
+  $("#as-context").innerHTML = c.topic ? `${icon("file")}Reading your ${esc(c.name)} files` : c.subj ? `${icon("info")}Answers stay on ${esc(c.subject)}` : "";
+  const starters = c.topic ? ["Explain the key ideas of this topic", "What will the exam ask about this?", "Quiz me with 3 quick questions", "What should I learn first here?"]
+    : c.subj ? [`What should I revise first in ${c.subj.short}?`, `Which ${c.subj.short} topics am I weakest in?`,
+      c.subj.kind === "english" ? `How does the ${c.subj.short} writing exam work?` : `What is on the ${c.subj.short} end of semester exam?`]
+    : ["What should I study today?", "Make me a revision plan until my exams", "Which topics am I weakest in?",
+      ...S.subjects.slice(0, 2).map(s => s.kind === "english" ? `How does the ${s.short} writing exam work?` : `What is on the ${s.short} end of semester exam?`)];
+  asBody.innerHTML = AS.msgs.length ? chatHTML(AS.msgs, false, true) : `
+    <div class="chat-empty"><h3>${c.topic || c.custom ? esc(c.name) : c.subj ? esc(c.subject) : "What can I help with?"}</h3>
+    <p class="muted small" style="margin-bottom:14px">${c.topic ? "This chat is only about this topic. I have read its course files." : c.subj ? `This chat is only about ${esc(c.subject)}. Each topic also has its own chat.`
+      : c.custom ? "Your own chat. I can see all your topics, exam dates, progress and flashcards, so ask anything."
+      : "I can see your topics, exam dates, confidence ratings, practice marks and flashcards. Each subject and topic also has its own chat."}</p>
+    <div class="chips" style="flex-direction:column;align-items:stretch">${starters.map(q => `<button class="chip" type="button">${esc(q)}</button>`).join("")}</div></div>`;
   asBody.scrollTop = asBody.scrollHeight;
 }
 function asToggle(open) {
   AS.open = open ?? !AS.open;
-  asEl.hidden = !AS.open; $("#scrim").hidden = !AS.open || innerWidth > 1400;
+  asEl.hidden = !AS.open; $("#scrim").hidden = !AS.open || (innerWidth > 1400 && !AS.wide);
   $("#open-assistant").setAttribute("aria-expanded", AS.open);
-  if (AS.open) { asDraw(); setTimeout(() => asInput.focus(), 50); } else $("#open-assistant").focus({ preventScroll: true });
+  if (!AS.open) asChatsToggle(false);
+  if (AS.open) { asUse(asKeyForPage()); setTimeout(() => asInput.focus(), 50); } else $("#open-assistant").focus({ preventScroll: true });
+}
+/* attached files: uploaded to this Mac right away (it pulls out their text), then sent by id with the message */
+function asFilesDraw() {
+  const box = $("#as-files"); box.hidden = !AS.files.length;
+  box.innerHTML = AS.files.map((f, k) => `<span class="file-chip">${icon(f.kind === "image" ? "camera" : "file")}<span class="nm">${esc(f.name)}</span>${
+    f.busy ? `<span class="faint">reading…</span>` : `<button type="button" class="x" data-k="${k}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button>`}</span>`).join("");
+}
+async function asAttach(list) {
+  for (const file of list) {
+    if (file.size > 18e6) { toast(`${file.name} is over 18 MB.`); continue; }
+    const slot = { name: file.name, busy: true }; AS.files.push(slot); asFilesDraw();
+    try {
+      const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = () => bad(new Error(`Couldn't open ${file.name}.`)); r.readAsDataURL(file); });
+      const f = await api("/api/assistant/attach", { name: file.name, mime: file.type, data });
+      Object.assign(slot, { id: f.id, name: f.name, kind: f.kind, busy: false });
+      if (f.long) toast(`${f.name} is very long: the assistant reads about the first 150,000 characters.`);
+    } catch (e) { AS.files.splice(AS.files.indexOf(slot), 1); toast(e.message.replace(/^Bad request: /, "")); }
+    asFilesDraw();
+  }
 }
 async function asSend(text) {
-  text = text.trim(); if (!text || $("#as-send").disabled) return;
-  AS.msgs.push({ role: "user", text }); asInput.value = ""; asInput.style.height = "";
+  text = text.trim(); const files = AS.files;
+  if ((!text && !files.length) || $("#as-send").disabled) return;
+  if (files.some(f => f.busy)) { toast("Still reading the file. Send it in a moment."); return; }
+  const key = AS.key, msgs = AS.msgs;
+  msgs.push({ role: "user", text: text || (files.length > 1 ? "Read the attached files and tell me the main points." : "Read the attached file and tell me the main points."),
+    files: files.length ? files.map(({ id, name, kind }) => ({ id, name, kind })) : undefined, typed: !!text });
+  AS.files = []; asFilesDraw(); asInput.value = ""; asInput.style.height = "";
+  store.set(chatKey(key), msgs.slice(-40));
   asDraw(); asBody.insertAdjacentHTML("beforeend", thinkingHTML("Thinking")); asBody.scrollTop = asBody.scrollHeight;
   $("#as-send").disabled = true;
   try {
-    const { answer } = await api("/api/assistant", { messages: AS.msgs, topic: current.topic || null });
-    AS.msgs.push({ role: "model", text: answer });
-  } catch (e) { const last = AS.msgs.pop(); asInput.value = last.text; toast(e.message); }
+    const where = key.startsWith("t:") ? { topic: key.slice(2) } : key.startsWith("s:") ? { subject: key.slice(2) } : {};
+    const { answer, read, links } = await api("/api/assistant", { messages: msgs, ...where });
+    msgs.push({ role: "model", text: answer, ...(read?.length ? { read } : {}), ...(links?.length ? { links } : {}) });
+  } catch (e) {
+    const last = msgs.pop(); toast(e.message);
+    if (key === AS.key) { asInput.value = last.typed === false ? "" : last.text; AS.files = last.files || []; asFilesDraw(); }
+  }
   $("#as-send").disabled = false;
-  store.set("assistant:chat", AS.msgs.slice(-40)); asDraw();
+  store.set(chatKey(key), msgs.slice(-40));
+  if (key.startsWith("c:")) { const list = customChats(), c = list.find(x => `c:${x.id}` === key); if (c) { c.at = Date.now(); store.set("assistant:custom", list); } }
+  asListsDraw();
+  if (key !== AS.key) return;                  // switched to another chat meanwhile: the answer is saved in its own chat
+  asDraw();
   const lastModel = $$(".msg.model", asBody).pop(); if (lastModel) asBody.scrollTop = lastModel.offsetTop - 12;
 }
 $("#open-assistant").onclick = () => asToggle();
 $("#as-close").onclick = () => asToggle(false);
+function asWide(on) {
+  AS.wide = on; store.set("assistant:wide", on);
+  asEl.classList.toggle("wide", on);
+  const b = $("#as-wide"); b.setAttribute("aria-pressed", on); b.title = on ? "Back to side panel" : "Full window";
+  b.setAttribute("aria-label", on ? "Shrink chat back to the side panel" : "Expand chat to the whole window");
+  b.innerHTML = icon(on ? "minimize" : "maximize");
+  if (AS.open) $("#scrim").hidden = innerWidth > 1400 && !on;
+}
+$("#as-wide").onclick = () => { asWide(!AS.wide); asInput.focus(); };
+asWide(AS.wide);
 $("#scrim").onclick = () => asToggle(false);
-$("#as-clear").onclick = () => { if ($("#as-send").disabled) return; AS.msgs = []; store.set("assistant:chat", []); asDraw(); asInput.focus(); };
+$("#as-clear").onclick = () => { if ($("#as-send").disabled) return; AS.msgs = []; AS.files = []; asFilesDraw(); store.set(chatKey(AS.key), []); asDraw(); asInput.focus(); };
+$("#as-chat").onclick = () => asChatsToggle($("#as-chats").hidden);
+$("#as-chats").onclick = asListClick;
+$("#as-side").onclick = asListClick;
+for (const box of [$("#as-chats"), $("#as-side")]) box.addEventListener("keydown", e => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches(".as-chat-row")) { e.preventDefault(); e.target.click(); }
+});
+asEl.addEventListener("click", e => { if (!$("#as-chats").hidden && !e.target.closest("#as-chats, #as-chat")) asChatsToggle(false); });
+AS.key = store.get("assistant:last", "general");
+$("#as-file").onchange = e => { asAttach([...e.target.files]); e.target.value = ""; };
+$("#as-files").onclick = e => { const x = e.target.closest(".x"); if (x) { AS.files.splice(+x.dataset.k, 1); asFilesDraw(); } };
+asInput.addEventListener("paste", e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); asAttach(fs); } });
+asEl.addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); asEl.classList.add("drop"); } });
+asEl.addEventListener("dragleave", e => { if (!asEl.contains(e.relatedTarget)) asEl.classList.remove("drop"); });
+asEl.addEventListener("drop", e => { e.preventDefault(); asEl.classList.remove("drop"); asAttach([...e.dataTransfer.files]); });
 $("#as-form").onsubmit = e => { e.preventDefault(); asSend(asInput.value); };
 asInput.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); asSend(asInput.value); } };
 asInput.oninput = () => { asInput.style.height = "auto"; asInput.style.height = Math.min(asInput.scrollHeight, 180) + "px"; };
-asBody.addEventListener("click", e => { const c = e.target.closest(".chip"); if (c) asSend(c.textContent); });
+asBody.addEventListener("click", e => {
+  const c = e.target.closest(".chip"); if (c) return asSend(c.textContent);
+  const ed = e.target.closest(".msg-edit"); if (ed) return asEdit(+ed.dataset.edit);
+});
+function asEdit(i) {
+  const m = AS.msgs[i], bubble = $(`.msg.user[data-n="${i}"]`, asBody);
+  if (!m || !bubble || $("#as-send").disabled || $(".msg-editor", asBody)) return;
+  const box = document.createElement("div");
+  box.className = "msg-editor";
+  box.innerHTML = `<textarea aria-label="Edit your message" rows="2"></textarea>${m.files?.length ? `<div class="atts">${m.files.map(f =>
+    `<span class="att">${icon(f.kind === "image" ? "camera" : "file")}${esc(f.name)}</span>`).join("")}</div>` : ""}
+    <p class="faint small">The answers after this message will be replaced.</p>
+    <div class="row"><button type="button" class="btn sm" data-cancel>Cancel</button><button type="button" class="btn sm primary" data-resend>${icon("send")}Send</button></div>`;
+  bubble.nextElementSibling?.classList.contains("msg-tools") && bubble.nextElementSibling.remove();
+  bubble.replaceWith(box);
+  const ta = $("textarea", box);
+  ta.value = m.typed === false ? "" : m.text;
+  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 320) + "px"; };
+  fit(); ta.oninput = fit; ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  const send = () => {
+    const text = ta.value.trim(); if (!text && !m.files?.length) return ta.focus();
+    AS.msgs.length = i;                          // drop this message and everything after it, then ask again
+    AS.files = (m.files || []).map(f => ({ ...f })); asFilesDraw();
+    store.set(chatKey(AS.key), AS.msgs); asSend(text);
+  };
+  $("[data-resend]", box).onclick = send;
+  $("[data-cancel]", box).onclick = () => asDraw();
+  ta.onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); asDraw(); }
+  };
+}
 document.addEventListener("click", e => { if (e.target.closest("[data-open-assistant]")) asToggle(true); });
 document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && AS.open && !$("#as-chats").hidden) { asChatsToggle(false); $("#as-chat").focus(); return; }
   if (e.key === "Escape" && AS.open) { asToggle(false); return; }
   if (e.key === "/" && !e.target.matches("input, textarea, select") && !AS.open) { e.preventDefault(); asToggle(true); return; }
   current.keys?.(e);
@@ -1084,11 +1499,12 @@ async function refresh() {
 async function route() {
   const [, page = "today", a, b, c] = decodeURIComponent(location.hash || "#/today").split("/");
   current = { page, a, topic: page === "topic" || page === "learn" ? a : null, sub: page === "learn" ? b : null };
+  if (AS.open && !$("#as-send").disabled && asKeyForPage() !== AS.key) asUse(asKeyForPage());
   tip.hidden = true;
   try {
     await refresh();
     if (page === "subjects") renderSubjects();
-    else if (page === "subject") renderSubject(a);
+    else if (page === "subject") renderSubject(a, b, c);
     else if (page === "topic") renderTopic(a, b);
     else if (page === "learn") await renderLearn(a, b, c);
     else if (page === "timetable") renderTimetable();

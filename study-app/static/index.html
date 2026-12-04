@@ -47,6 +47,8 @@
   </div>
 
   <aside class="assistant" id="assistant" aria-label="Study assistant" hidden>
+    <nav class="as-side" id="as-side" aria-label="Chats"></nav>
+    <div class="as-main">
     <div class="as-head">
       <div>
         <h2>Assistant</h2>
@@ -54,15 +56,21 @@
       </div>
       <div class="as-actions">
         <button class="icon-btn" id="as-clear" aria-label="Start a new conversation" title="New conversation"><span class="i" data-i="refresh"></span></button>
+        <button class="icon-btn" id="as-wide" aria-label="Expand chat to the whole window" aria-pressed="false" title="Full window"><span class="i" data-i="maximize"></span></button>
         <button class="icon-btn" id="as-close" aria-label="Close assistant" title="Close (Esc)"><span class="i" data-i="x"></span></button>
       </div>
     </div>
+    <button class="as-chat" id="as-chat" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="as-chats" title="Switch chat"></button>
+    <div class="as-chats" id="as-chats" role="menu" aria-label="Chats" hidden></div>
     <div class="as-context" id="as-context"></div>
     <div class="as-body" id="as-body"></div>
+    <div class="as-files" id="as-files" hidden></div>
     <form class="composer" id="as-form">
-      <textarea id="as-input" rows="1" placeholder="Ask about your plan, a topic or your progress" aria-label="Message the assistant"></textarea>
+      <label class="icon-btn" title="Attach files: PDF, slides, Word, photos" aria-label="Attach files"><span class="i" data-i="clip"></span><input type="file" id="as-file" multiple accept="image/*,.pdf,.docx,.pptx,.txt,.md,.csv,.tex" hidden></label>
+      <textarea id="as-input" rows="1" placeholder="Ask anything, or attach a file" aria-label="Message the assistant"></textarea>
       <button class="icon-btn primary" id="as-send" aria-label="Send"><span class="i" data-i="send"></span></button>
     </form>
+    </div>
   </aside>
 </div>
 
