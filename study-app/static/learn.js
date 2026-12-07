@@ -23,7 +23,7 @@ const loadingHTML = (title, text) => `<div class="gen-wait" role="status"><span 
 /* ---------- topic page: the Learn tab ---------- */
 async function paneLearn(t) {
   const pane = $("#pane");
-  if (!S.has_key) { pane.innerHTML = `<div class="rows empty"><h3>Connect Gemini to start learning</h3><p>Learn mode builds lessons, notes, slides and tests from your course files with Gemini.</p><a class="btn primary" href="#/settings">Open settings</a></div>`; return; }
+  if (!S.has_key) { pane.innerHTML = `<div class="rows empty"><h3>Connect an AI to start learning</h3><p>Learn mode builds lessons, notes, slides and tests from your course files with AI: Gemini, or another one such as Kimi or ChatGPT.</p><a class="btn primary" href="#/settings">Open settings</a></div>`; return; }
   pane.innerHTML = loadingHTML("Building your lesson plan", `Gemini is reading ${t.files ? plural(t.files, "course file") : "the syllabus"} for ${esc(t.name)} and splitting it into short lessons. This takes about 20 seconds the first time.`);
   let data;
   try { data = await api("/api/learn/outline", { topic: t.id }); }

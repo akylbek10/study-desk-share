@@ -13,6 +13,7 @@ import mimetypes
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -380,8 +381,8 @@ AGY_PICK = threading.local()          # a job can ask for its own models and tim
 
 
 def agy_chain(think):
-    """The chosen model first, then Gemini Flash (high, medium, low): whichever still has quota."""
-    order = [*getattr(AGY_PICK, "models", []), agy_model(think), "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", agy_model(not think)]
+    """The chosen model first, then other Gemini 4 models: whichever still has quota (agy dropped Flash in Dec 2026)."""
+    order = [*getattr(AGY_PICK, "models", []), agy_model(think), "gemini-4-hydrogen-medium", "gemini-4-neon-high", "gemini-4-neon-medium", agy_model(not think)]
     chain = list(dict.fromkeys(m for m in order if m))
     ok = [m for m in chain if AGY_QUOTA.get(m, 0) < time.time()]
     return ok or chain[-1:]
@@ -390,8 +391,8 @@ def agy_chain(think):
 def agy_model(think):
     """Models come from .env (the setup guide writes them from `agy models`); read on every call."""
     if think:   # tutor, tests, notes
-        return os.environ.get("AGY_MODEL") or read_env().get("AGY_MODEL") or "gemini-3.8-flash-high"
-    return os.environ.get("AGY_FAST_MODEL") or read_env().get("AGY_FAST_MODEL") or "gemini-3.8-flash-medium"   # sorting
+        return os.environ.get("AGY_MODEL") or read_env().get("AGY_MODEL") or "gemini-4-neon-high"
+    return os.environ.get("AGY_FAST_MODEL") or read_env().get("AGY_FAST_MODEL") or "gemini-4-neon-medium"   # sorting
 
 
 class AgyError(Exception):
@@ -467,6 +468,440 @@ def agy_call(contents, system=None, schema=None, think=True):
     return res.get("response", "").strip()
 
 
+# ---------- any other AI: an OpenAI-compatible API (Kimi, OpenAI, DeepSeek, OpenRouter, Ollama, ...) ----------
+# STUDY_ENGINE=openai in .env, with AI_BASE_URL, AI_API_KEY, AI_MODEL and AI_FAST_MODEL (written by Settings).
+def ai_conf():
+    env = read_env()
+    get = lambda k: os.environ.get(k) or env.get(k, "")
+    return {"base": get("AI_BASE_URL").rstrip("/"), "key": get("AI_API_KEY"), "model": get("AI_MODEL"), "fast": get("AI_FAST_MODEL")}
+
+
+def openai_on():
+    c = ai_conf()
+    return os.environ.get("STUDY_ENGINE", read_env().get("STUDY_ENGINE", "agy")) == "openai" and bool(c["base"] and c["model"])
+
+
+def ai_ready():
+    return bool(api_key()) or agy_on() or openai_on() or cli_on()
+
+
+def ai_public():
+    """What the pages show about the AI in use; the key itself never leaves the Mac."""
+    c, k = ai_conf(), cli_conf()
+    engine = "cli" if cli_on() else "openai" if openai_on() else "agy" if agy_on() else "key" if api_key() else ""
+    return {"engine": engine, "base": c["base"], "model": c["model"], "fast": c["fast"] or c["model"], "has_key": bool(c["key"]),
+            "cli": k["tool"], "cli_name": CLI_TOOLS.get(k["tool"], {}).get("name", ""), "cli_model": k["model"],
+            "cli_fast": k["fast"]}
+
+
+AI_QUIRKS = {}     # API address -> the request options it refused once (json_schema, json_object, temperature, max_tokens)
+
+
+def _pdf_as_text(data):
+    f = Path(tempfile.mkstemp(suffix=".pdf")[1])
+    try:
+        f.write_bytes(data)
+        return doc_text(f)
+    except Exception:
+        return ""
+    finally:
+        f.unlink(missing_ok=True)
+
+
+def _json_in(text):
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    text = fenced.group(1) if fenced else text
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("no JSON in the answer")       # retried once by gemini()
+    try:
+        return json.loads(text[a:b + 1])
+    except ValueError:                                  # a lone backslash from LaTeX: keep it as a backslash
+        return json.loads(re.sub(r'\\\\|\\(?!["\\/bfnrtu])', lambda m: m.group(0) if len(m.group(0)) == 2 else "\\\\",
+                                 text[a:b + 1]))
+
+
+def openai_call(contents, system=None, schema=None, temperature=0.6, think=True, conf=None):
+    if HOSTED:
+        raise GeminiError(MAC_ONLY)
+    c = conf or ai_conf()
+    model = (c["model"] if think else c["fast"]) or c["model"]
+    quirks = AI_QUIRKS.setdefault(c["base"], set())
+    msgs = []
+    for m in contents:
+        parts = []
+        for x in m.get("parts", []):
+            if x.get("text"):
+                parts.append({"type": "text", "text": x["text"]})
+            d = x.get("inlineData") or x.get("inline_data")
+            if d and d.get("data"):
+                mime = d.get("mimeType") or d.get("mime_type") or "image/jpeg"
+                if mime.startswith("image/"):
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{d['data']}"}})
+                else:                                  # most of these APIs take no PDFs: send what can be read of it
+                    text = _pdf_as_text(base64.b64decode(d["data"])) if mime == "application/pdf" else ""
+                    parts.append({"type": "text", "text": f"[Attached file, as text]\n{text}" if text.strip()
+                                  else "[An attached file (probably a scan) could not be read as text.]"})
+        role = "user" if m.get("role", "user") == "user" else "assistant"
+        if role == "assistant" or all(x["type"] == "text" for x in parts):
+            content = "\n\n".join(x.get("text", "") for x in parts)
+        else:
+            content = parts
+        msgs.append({"role": role, "content": content})
+
+    def body():
+        s, b = system or "", {"model": model}
+        if schema:
+            if "json_schema" not in quirks:
+                b["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": _no_ordering(schema)}}
+            else:
+                if "json_object" not in quirks:
+                    b["response_format"] = {"type": "json_object"}
+                s += ("\n\n" if s else "") + ("Reply with ONE JSON object and nothing else, following this JSON schema:\n"
+                                              + json.dumps(_no_ordering(schema)))
+        if "temperature" not in quirks:
+            b["temperature"] = temperature
+        if "max_tokens" not in quirks:
+            b["max_tokens"] = 32000
+        b["messages"] = ([{"role": "system", "content": s}] if s else []) + msgs
+        return b
+
+    headers = {"Content-Type": "application/json", "User-Agent": f"StudyDesk/{app_version()}"}
+    if c["key"]:
+        headers["Authorization"] = f"Bearer {c['key']}"
+    busy = 0
+    for _ in range(7):              # each round leaves out one option this API refused, or waits out a busy moment
+        req = urllib.request.Request(f"{c['base']}/chat/completions", data=json.dumps(body()).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=getattr(AGY_PICK, "timeout", AGY_TIMEOUT)) as r:
+                out = json.load(r)
+            break
+        except urllib.error.HTTPError as e:
+            try:
+                msg = e.read().decode(errors="replace")[:600]
+            except Exception:
+                msg = ""
+            if e.code in (400, 413, 422) and re.search(r"context (length|size|window)|prompt is too long|too many (input )?tokens|request too large", msg, re.I):
+                raise GeminiError(f"'{model}' can't hold this much text at once (your course files for the topic). Choose a "
+                                  "model with a bigger context window (128k tokens or more) in Settings.")
+            if e.code in (400, 422):
+                drop = next((q for q, pat in (("json_schema", r"json_schema|response_format|schema"),
+                                              ("json_object", r"json_object|response_format"),
+                                              ("temperature", r"temperature"),
+                                              ("max_tokens", r"max_tokens|max_completion|maximum.{0,30}tokens|token.{0,20}limit"))
+                             if q not in quirks and re.search(pat, msg, re.I)), None)
+                if drop:
+                    quirks.add(drop)
+                    continue
+            if e.code in (500, 502, 503, 504) and busy < 2:
+                busy += 1
+                time.sleep(4 * busy)
+                continue
+            if e.code in (401, 403):
+                raise GeminiError(f"The AI service refused the key (error {e.code}). Check it in Settings.")
+            if e.code == 429:
+                raise GeminiError("The AI service says you've hit your limit. Wait a while and try again.")
+            if e.code == 404:
+                raise GeminiError(f"The AI service doesn't know the model '{model}', or the API address is wrong (404).")
+            msg = re.sub(r"\s+", " ", msg)[:200]
+            raise GeminiError(f"AI service error {e.code}: {msg or e.reason}")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise GeminiError(f"Couldn't reach the AI service: {getattr(e, 'reason', e)}")
+    else:
+        raise GeminiError("The AI service kept refusing the request.")
+    AGY_PICK.used = model
+    choice = (out.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content") or ""
+    if isinstance(text, list):
+        text = "".join(x.get("text", "") for x in text if isinstance(x, dict))
+    if schema:
+        if choice.get("finish_reason") == "length":
+            raise ValueError("answer cut off")
+        return _json_in(text)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    if not text:
+        raise GeminiError("The AI service sent an empty answer. Try again.")
+    return text
+
+
+def openai_models(c):
+    headers = {"User-Agent": f"StudyDesk/{app_version()}", **({"Authorization": f"Bearer {c['key']}"} if c["key"] else {})}
+    with urllib.request.urlopen(urllib.request.Request(f"{c['base']}/models", headers=headers), timeout=20) as r:
+        return sorted({m["id"] for m in json.load(r).get("data", []) if isinstance(m, dict) and m.get("id")})
+
+
+def api_ai_provider(b):
+    """Connect any OpenAI-compatible AI (action save), list its models (models), or go back to Gemini (off)."""
+    act = b.get("action", "save")
+    if act == "off":
+        env_set(STUDY_ENGINE="agy")
+        return {"ok": True}
+    env = read_env()
+    base = str(b.get("base") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https?://[^\s/]+(/\S*)?", base):
+        raise GeminiError("Paste the service's API address: it starts with https://")
+    key = str(b.get("key") or "").strip() or (env.get("AI_API_KEY", "") if base == env.get("AI_BASE_URL") else "")
+    if key and not re.fullmatch(r"[\x21-\x7e]{8,500}", key):
+        raise GeminiError("That doesn't look like an API key.")
+    c = {"base": base, "key": key, "model": str(b.get("model") or "").strip()[:120], "fast": str(b.get("fast") or "").strip()[:120]}
+    if act == "models":
+        try:
+            return {"models": openai_models(c)}
+        except urllib.error.HTTPError as e:
+            raise GeminiError("The service refused the key." if e.code in (401, 403) else
+                              f"The service didn't list its models (error {e.code}). Type the model name from its website.")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise GeminiError(f"Couldn't reach {base}: {getattr(e, 'reason', e)}")
+    if not c["model"]:
+        raise GeminiError("Choose or type a model name.")
+    start = time.time()
+    test = openai_call([{"role": "user", "parts": [{"text": 'Return {"ok": true, "word": "ready"}.'}]}], "Be brief.",
+                       {"type": "object", "properties": {"ok": {"type": "boolean"}, "word": {"type": "string"}},
+                        "required": ["ok", "word"]}, 0.2, conf=c)
+    if not isinstance(test, dict):
+        raise GeminiError("The AI answered, but not in the format Study Desk needs. Try another model.")
+    env_set(STUDY_ENGINE="openai", AI_BASE_URL=base, AI_API_KEY=key, AI_MODEL=c["model"], AI_FAST_MODEL=c["fast"] or c["model"])
+    return {"ok": True, "seconds": round(time.time() - start), "model": c["model"]}
+
+
+# ---------- your AI subscription through its own app: Claude Code, Codex (ChatGPT), Kimi Code ----------
+# STUDY_ENGINE=cli in .env, with AI_CLI (claude, codex or kimi) and optional AI_CLI_MODEL / AI_CLI_FAST_MODEL.
+# Each runs once per job in an empty temporary folder, with its tools off, so it can only answer.
+# Tested 6 Dec 2026: Claude Code 2.1.333 and codex-cli 0.165.0; Kimi Code CLI from its docs only.
+CLI_TOOLS = {
+    "claude": {"name": "Claude (Claude Code)", "login": ["auth", "login"],
+               "install": "curl -fsSL https://claude.ai/install.sh | bash", "models": "sonnet, opus or haiku"},
+    "codex": {"name": "ChatGPT (Codex)", "login": ["login"],
+              "install": "npm install -g @openai/codex", "models": "empty = Codex's default"},
+    "kimi": {"name": "Kimi (Kimi Code)", "login": ["login"],
+             "install": "curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash", "models": "empty = Kimi's default"},
+}
+
+
+def cli_env():
+    home = Path.home()
+    extra = [home / ".local/bin", home / ".kimi-code/bin", home / ".npm-global/bin", home / ".bun/bin",
+             Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    return {**os.environ, "PATH": ":".join([*map(str, extra), os.environ.get("PATH", "/usr/bin:/bin")])}
+
+
+def find_cli(tool):
+    return shutil.which(tool, path=cli_env()["PATH"]) if tool in CLI_TOOLS else None
+
+
+def cli_conf():
+    env = read_env()
+    get = lambda k: os.environ.get(k) or env.get(k, "")
+    return {"tool": get("AI_CLI"), "model": get("AI_CLI_MODEL"), "fast": get("AI_CLI_FAST_MODEL")}
+
+
+def cli_on():
+    return (os.environ.get("STUDY_ENGINE", read_env().get("STUDY_ENGINE", "agy")) == "cli"
+            and cli_conf()["tool"] in CLI_TOOLS)
+
+
+def _strict(s):
+    """A schema as OpenAI's strict mode (used by Codex) wants it: every key listed, optional ones may be null."""
+    if isinstance(s, list):
+        return [_strict(x) for x in s]
+    if not isinstance(s, dict):
+        return s
+    s = {k: _strict(v) for k, v in s.items() if k != "propertyOrdering"}
+    if s.get("type") == "object" and "properties" in s:
+        req = set(s.get("required", []))
+        for k, v in s["properties"].items():
+            if k not in req and isinstance(v.get("type"), str):
+                v["type"] = [v["type"], "null"]
+                if "enum" in v:
+                    v["enum"] = [*v["enum"], None]
+        s["required"] = list(s["properties"])
+        s["additionalProperties"] = False
+    return s
+
+
+def _no_nulls(x):
+    if isinstance(x, dict):
+        return {k: _no_nulls(v) for k, v in x.items() if v is not None}
+    return [_no_nulls(v) for v in x] if isinstance(x, list) else x
+
+
+def _cli_error(tool, raw):
+    name, text = CLI_TOOLS[tool]["name"], re.sub(r"\s+", " ", raw or "").strip()
+    if re.search(r"not logged in|log ?in|logged out|not authenticated|unauthori[sz]ed|\b401\b|credential|expired", text, re.I):
+        return f"Sign in to {name} first: Settings → AI engine → Sign in."
+    if re.search(r"usage limit|rate limit|quota|\b429\b|limit reached|reached your", text, re.I):
+        return f"{name} says your subscription's limit is reached for now. Try again later."
+    return f"{name} didn't answer: {text[-240:] or 'no output'}"
+
+
+def cli_call(contents, system=None, schema=None, temperature=0.6, think=True, conf=None):
+    if HOSTED:
+        raise GeminiError(MAC_ONLY)
+    c = conf or cli_conf()
+    tool = c["tool"]
+    if tool not in CLI_TOOLS:
+        raise GeminiError("Choose which AI app to use in Settings → AI engine.")
+    name, exe = CLI_TOOLS[tool]["name"], find_cli(tool)
+    if not exe:
+        raise GeminiError(f"{name} isn't installed on this Mac yet: Settings → AI engine → Install.")
+    model = (c["model"] if think else c["fast"]) or c["model"]
+    work = Path(tempfile.mkdtemp(prefix="studydesk-ai-"))   # away from your folders: no project files, settings or AGENTS.md
+    try:
+        turns, files = [], []
+        for m in contents:
+            chunk = []
+            for x in m.get("parts", []):
+                if x.get("text"):
+                    chunk.append(x["text"])
+                d = x.get("inlineData") or x.get("inline_data")
+                if d and d.get("data"):
+                    mime, data = d.get("mimeType") or d.get("mime_type") or "image/jpeg", base64.b64decode(d["data"])
+                    if (mime.startswith("image/") and tool != "kimi") or (mime == "application/pdf" and tool == "claude"):
+                        files.append((mime, data))
+                        chunk.append(f"[Attachment {len(files)}]")
+                    else:
+                        text = _pdf_as_text(data) if mime == "application/pdf" else ""
+                        chunk.append(f"[Attached file, as text]\n{text}" if text.strip()
+                                     else f"[An attached {'image' if mime.startswith('image/') else 'scanned file'} that this AI can't see.]")
+            turns.append(("STUDENT" if m.get("role", "user") == "user" else "YOU (your earlier reply)", "\n".join(chunk)))
+        body = turns[0][1] if len(turns) == 1 else (
+            "CONVERSATION SO FAR:\n\n" + "\n\n".join(f"--- {w} ---\n{t}" for w, t in turns)
+            + "\n\nWrite your next reply to the student's last message.")
+        rules = ("You are the AI engine of Study Desk, a study app. Answer only from what you are given here: never run "
+                 "commands, read or edit files, or browse. Reply directly with the answer itself."
+                 + (f"\n\nINSTRUCTIONS:\n{system}" if system else ""))
+        if schema and tool == "kimi":
+            rules += "\n\nReply with ONE JSON object and nothing else, following this JSON schema:\n" + json.dumps(_no_ordering(schema))
+        stdin = ""
+        if tool == "claude":
+            blocks = [{"type": "text", "text": body}] + [
+                {"type": "image" if mime.startswith("image/") else "document",
+                 "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}} for mime, data in files]
+            cmd = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "",
+                   "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence", "--system-prompt", rules]
+            if schema:
+                cmd += ["--json-schema", json.dumps(_no_ordering(schema))]
+            stdin = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}) + "\n"
+        elif tool == "codex":
+            cmd = [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", str(work),
+                   "-o", str(work / "answer.txt"), "-c", f'model_reasoning_effort="{"high" if think else "low"}"']
+            for i, (mime, data) in enumerate(files, 1):
+                f = work / f"attachment{i}{mimetypes.guess_extension(mime) or '.jpg'}"
+                f.write_bytes(data)
+                cmd += ["-i", str(f)]
+            if schema:
+                (work / "schema.json").write_text(json.dumps(_strict(schema)))
+                cmd += ["--output-schema", str(work / "schema.json")]
+            cmd.append("-")
+            stdin = rules + "\n\n" + body
+        else:
+            (work / "study-desk.md").write_text("---\nname: study-desk\ndescription: Study Desk's AI engine, text answers "
+                                                "only\ntools: []\n---\n" + rules)
+            cmd = [exe, "-p", body, "--agent-file", str(work / "study-desk.md"), "--output-format", "stream-json"]
+        if model:
+            cmd += ["--model", model] if tool != "codex" else ["-m", model]
+        limit = getattr(AGY_PICK, "timeout", AGY_TIMEOUT)
+        with AGY_SLOTS:
+            try:
+                r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=work, timeout=limit, env=cli_env())
+            except subprocess.TimeoutExpired:
+                raise GeminiError(f"{name} gave no answer in {limit // 60} minutes.")
+        lines = []
+        for line in r.stdout.splitlines():
+            try:
+                lines.append(json.loads(line))
+            except ValueError:
+                pass
+        text = ""
+        if tool == "claude":
+            res = next((x for x in reversed(lines) if isinstance(x, dict) and x.get("type") == "result"), None)
+            if not res or res.get("is_error"):
+                raise GeminiError(_cli_error(tool, (res or {}).get("result") or r.stderr or r.stdout))
+            if schema and isinstance(res.get("structured_output"), dict):
+                AGY_PICK.used = f"claude:{model or 'default'}"
+                return res["structured_output"]
+            text = res.get("result") or ""
+        elif tool == "codex":
+            ans = work / "answer.txt"
+            if r.returncode or not ans.exists():
+                raise GeminiError(_cli_error(tool, r.stderr or r.stdout))
+            text = ans.read_text(errors="replace")
+        else:
+            if r.returncode:
+                raise GeminiError(_cli_error(tool, r.stderr or r.stdout))
+            for x in lines:
+                if isinstance(x, dict) and x.get("role") == "assistant" and x.get("content") and not x.get("tool_calls"):
+                    v = x["content"]
+                    text = v if isinstance(v, str) else "".join(y.get("text", "") for y in v if isinstance(y, dict))
+        AGY_PICK.used = f"{tool}:{model or 'default'}"
+        if schema:
+            return _no_nulls(_json_in(text))
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        if not text:
+            raise GeminiError(_cli_error(tool, r.stderr or "empty answer"))
+        return text
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def open_in_terminal(command):
+    try:
+        r = subprocess.run(["osascript", "-e", "on run argv", "-e", 'tell application "Terminal" to do script (item 1 of argv)',
+                            "-e", 'tell application "Terminal" to activate', "-e", "end run", command],
+                           capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        r = None
+    if not r or r.returncode:
+        raise GeminiError("Couldn't open Terminal. Allow Study Desk to control Terminal in System Settings → "
+                          "Privacy & Security → Automation, then try again.")
+
+
+def cli_signed_in(tool, exe):
+    """True/False when the app can tell, None when it can't (Kimi: the test answer shows it)."""
+    try:
+        if tool == "claude":
+            r = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=20, env=cli_env())
+            return bool(json.loads(r.stdout or "{}").get("loggedIn"))
+        if tool == "codex":
+            r = subprocess.run([exe, "login", "status"], capture_output=True, text=True, timeout=20, env=cli_env())
+            return r.returncode == 0 and "logged in" in (r.stdout + r.stderr).lower()
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return None
+    return None
+
+
+def api_ai_cli(b):
+    """Use an AI subscription through its own app: status, install / sign in (in Terminal), save (with a test)."""
+    act, tool = b.get("action", "status"), b.get("tool")
+    if act == "status":
+        return {"tools": {k: {"name": v["name"], "installed": bool(find_cli(k)), "models": v["models"], "install": v["install"],
+                              "signed_in": cli_signed_in(k, find_cli(k)) if find_cli(k) else False}
+                          for k, v in CLI_TOOLS.items()}}
+    if tool not in CLI_TOOLS:
+        raise GeminiError("Choose Claude, ChatGPT or Kimi.")
+    exe = find_cli(tool)
+    if act == "install":
+        open_in_terminal(CLI_TOOLS[tool]["install"])
+        return {"ok": True}
+    if not exe:
+        raise GeminiError(f"Install {CLI_TOOLS[tool]['name']} first.")
+    if act == "login":
+        open_in_terminal(" ".join(shlex.quote(x) for x in [exe, *CLI_TOOLS[tool]["login"]]))
+        return {"ok": True}
+    c = {"tool": tool, "model": str(b.get("model") or "").strip()[:80], "fast": str(b.get("fast") or "").strip()[:80]}
+    if not re.fullmatch(r"[\w.\-/:\[\]]*", c["model"] + c["fast"]):
+        raise GeminiError("A model name has only letters, digits, dots, dashes and slashes.")
+    start = time.time()
+    test = cli_call([{"role": "user", "parts": [{"text": 'Return {"ok": true, "word": "ready"}.'}]}], "Be brief.",
+                    {"type": "object", "properties": {"ok": {"type": "boolean"}, "word": {"type": "string"}},
+                     "required": ["ok", "word"]}, conf={**c, "fast": c["fast"] or c["model"]}, think=False)
+    if not isinstance(test, dict):
+        raise GeminiError("The AI answered, but not in the format Study Desk needs.")
+    env_set(STUDY_ENGINE="cli", AI_CLI=tool, AI_CLI_MODEL=c["model"], AI_CLI_FAST_MODEL=c["fast"] or c["model"])
+    return {"ok": True, "seconds": round(time.time() - start), "name": CLI_TOOLS[tool]["name"]}
+
+
 # The model often writes LaTeX in JSON without doubling the backslash, so "\text" arrives as a tab + "ext",
 # "\frac" as a form feed + "rac", "\rightarrow" as a carriage return + "ightarrow". Put the backslash back.
 TEX_LOST = [(re.compile(r"\t(?=ext(?:bf|it|rm|sf|tt)?\{|imes|heta|frac|ilde|riangle|(?:an|au|o)(?![a-z]))"), r"\\t"),
@@ -504,6 +939,10 @@ def _gemini(contents, system=None, schema=None, temperature=0.6, think=True):
     """think=True lets the model reason before answering (slower, far fewer mistakes); False for simple sorting jobs."""
     if HOSTED:
         raise GeminiError(MAC_ONLY)
+    if cli_on():
+        return cli_call(contents, system, schema, temperature, think)
+    if openai_on():
+        return openai_call(contents, system, schema, temperature, think)
     if agy_on():
         try:
             return agy_call(contents, system, schema, think)
@@ -1170,7 +1609,7 @@ def api_state(_):
             "term": CONFIG.get("term"),
             "assessments": upcoming_assessments(), "readiness": readiness, "pass_mark": PASS_MARK,
             "tasks": tasks_for_app(),
-            "timetable": CONFIG.get("timetable", []), "today": tdy, "has_key": bool(api_key()) or agy_on(),
+            "timetable": CONFIG.get("timetable", []), "today": tdy, "has_key": ai_ready(), "ai": ai_public(),
             "model": p["settings"].get("model", ""), "name": p["settings"].get("name", ""),
             "setup_needed": needs_setup(), "app": bool(os.environ.get("STUDY_HOME")), "version": app_version(),
             "compass": compass_public(),
@@ -1486,7 +1925,7 @@ def api_insights(_):
 
 
 # ---------- Exam prep: mock tests written like the real NCUK papers, from the student's own past papers ----------
-MOCK_MODELS = ["gemini-4-hydrogen-high", "gemini-4-argon-high"]    # the best models: quality matters more than speed
+MOCK_MODELS = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"]    # the best models: quality matters more than speed
 MOCK_TIMEOUT = 1500                                                 # seconds for one model call
 MOCK_KEEP = 25                                                      # mocks kept per subject
 EXAM_DIR = DATA / "exams"
@@ -2013,7 +2452,7 @@ def topic_links(tid):
 
 def sort_links():
     """Ask the AI (fast model) which topic each still-unplaced link belongs to; remembered in data/link_topics.json."""
-    if not (api_key() or agy_on()):
+    if not ai_ready():
         return
     done = load("link_topics.json", {})
     placed = {(l.get("course"), l["id"]) for tid in TOPICS for l in topic_links(tid)}
@@ -2106,7 +2545,7 @@ def file_week(path):
 def plan_refresh():
     """Add to the programme the weeks the plan lacks (or only guessed) once teachers have put files in for them.
     Each week's files are looked at once (data/plan_refresh.json), so nothing is asked twice."""
-    if not CONFIG["subjects"] or "term" not in CONFIG or not (api_key() or agy_on()) or not PLAN_LOCK.acquire(blocking=False):
+    if not CONFIG["subjects"] or "term" not in CONFIG or not ai_ready() or not PLAN_LOCK.acquire(blocking=False):
         return
     try:
         cur = week_of(date.today()) or 0
@@ -2370,15 +2809,40 @@ def sub_material(tid, sub, limit=350_000):
     return "".join(parts)
 
 
+def topic_classes(tid):
+    """Finished notes of the classes the student recorded for this topic, oldest first."""
+    return sorted((c for c in api_class_list({"topic": tid})["classes"] if c.get("status") == "done" and c.get("sections")),
+                  key=lambda c: (c["date"], c["created"]))
+
+
+def class_material(tid, limit=60_000):
+    """What the teacher actually taught and said in the recorded classes; the newest classes win when it's too long."""
+    parts, total = [], 0
+    for c in reversed(topic_classes(tid)):
+        said = [a["text"] + (f" ({a['date']})" if a.get("date") else "") for a in c.get("announcements", [])]
+        chunk = (f"\n\n===== CLASS ON {c['date']}: {c.get('title') or 'recorded class'} =====\n"
+                 + "\n\n".join(s["notes"] for s in c["sections"])
+                 + ("\n\nSaid in class:\n- " + "\n- ".join(said) if said else ""))
+        if total + len(chunk) > limit:
+            continue
+        parts.insert(0, chunk)
+        total += len(chunk)
+    return "".join(parts)
+
+
 def learn_system(tid, sub=None, extra=""):
     material = sub_material(tid, sub) if sub else topic_material(tid, 350_000)
-    no_lessons = "" if material else (
+    classes = class_material(tid)
+    no_lessons = "" if material or classes else (
         "There are no lesson files for this topic yet (it may not have been taught). Use the standard UK A-level / "
         "NCUK foundation-year syllabus.\n")
     focus = (f"\nCurrent subtopic: {sub['title']}. Summary: {sub.get('summary', '')}. "
              f"Objectives: {'; '.join(sub.get('objectives', []))}.") if sub else ""
     return (f"{STYLE}{kind_rules(tid)}\nTopic: {topic_label(tid)}.{focus}\n{extra}\n{no_lessons}"
-            + (f"\nThe student's course materials (base everything on them and follow their notation and methods):\n{material}" if material else ""))
+            + (f"\nThe student's course materials (base everything on them and follow their notation and methods):\n{material}" if material else "")
+            + (f"\n\nNOTES FROM THE STUDENT'S OWN RECORDED CLASSES (what their teacher actually taught: use these "
+               f"explanations, worked examples, methods and tips too, stress what the teacher stressed, and keep any exam "
+               f"hints they gave; the course materials win if the two disagree on a fact):{classes}" if classes else ""))
 
 
 OUTLINE_SCHEMA = {"type": "object", "properties": {"subtopics": {"type": "array", "items": {"type": "object", "properties": {
@@ -2964,7 +3428,7 @@ SORT_LOCK = threading.Lock()
 
 def auto_sort(paths=None):
     """Ask Gemini where each unsorted file belongs. Returns how many files it sorted."""
-    if not (api_key() or agy_on()) or not SORT_LOCK.acquire(blocking=False):
+    if not ai_ready() or not SORT_LOCK.acquire(blocking=False):
         return 0
     try:
         smap = sorted_map()
@@ -4280,7 +4744,11 @@ def review_save(tid, obj):
 
 
 def review_sig(tid):
-    return sorted(topic_files(tid, shared=False))
+    """What the notes were made from: a new or redone class recording also makes them out of date."""
+    import hashlib
+    return sorted(topic_files(tid, shared=False)) + [
+        f"class:{c['id']}:" + hashlib.md5(json.dumps(c["sections"], ensure_ascii=False).encode()).hexdigest()[:8]
+        for c in topic_classes(tid)]
 
 
 def make_review(tid):
@@ -4289,7 +4757,8 @@ def make_review(tid):
     essay = kind_of(tid) == "essay"
     prompt = (
         "Write REVIEW NOTES for the WHOLE topic, so the student can recall everything in one look before a class test or "
-        "the exam and not re-read their chat history. Use ONLY the course materials: their notation, formulas, methods "
+        "the exam and not re-read their chat history. Use ONLY the course materials and the notes from the student's "
+        "recorded classes (with the teacher's examples, tips and exam hints): their notation, formulas, methods "
         "and exam-question style. Markdown, exactly these sections:\n"
         "## In one minute\n3 to 5 bullets: what this topic is about and what you must be able to do.\n"
         "## Key ideas and definitions\nEach term in **bold** with its meaning in one line, in the wording an examiner accepts.\n"
@@ -4404,7 +4873,8 @@ def review_warmup():
             todo = sorted((t for t in TOPICS.values() if t["start"] <= today()), key=lambda t: t["start"], reverse=True)
             for t in todo:
                 r = review_load(t["id"])
-                if api_key() and (not r.get("md") or r.get("files") != review_sig(t["id"])) and topic_files(t["id"], shared=False):
+                if api_key() and (not r.get("md") or r.get("files") != review_sig(t["id"])) and (
+                        topic_files(t["id"], shared=False) or topic_classes(t["id"])):
                     build_review(t["id"])
                     time.sleep(20)
         except GeminiError as e:            # over the free limit: try again later
@@ -5302,7 +5772,8 @@ def agy_check():
         agy_signin_stop()
         smart, fast = pick_agy_models(models)
         env = read_env()
-        if not env.get("AGY_MODEL") or env["AGY_MODEL"] not in models or re.search(r"argon|pro-|hydrogen", env["AGY_MODEL"]):
+        if not env.get("AGY_MODEL") or env["AGY_MODEL"] not in models or (     # the costly models only on a fresh setup,
+                needs_setup() and re.search(r"argon|pro-|hydrogen", env["AGY_MODEL"])):   # never over a choice made later
             env_set(AGY_MODEL=smart)
         if not env.get("AGY_FAST_MODEL") or env["AGY_FAST_MODEL"] not in models:
             env_set(AGY_FAST_MODEL=fast)
@@ -5354,7 +5825,7 @@ def api_setup(_):
     return {
         "done": bool(st.get("done")), "name": progress()["settings"].get("name", ""), "app": bool(os.environ.get("STUDY_HOME")),
         "version": app_version(), "port": PORT, "home": str(paths.HOME),
-        "engine": {"installed": os.path.exists(AGY), "has_key": bool(api_key()),
+        "engine": {"installed": os.path.exists(AGY), "has_key": bool(api_key()), "ai": ai_public(),
                    "install": JOBS.get("agy_install"), "signing_in": bool(signin and signin.poll() is None),
                    "signin_url": AGY_SIGNIN.get("url"), "signin_out": AGY_SIGNIN.get("out", "")[-600:]},
         "intostudy": {**{k: sync.get(k) for k in ("state", "step", "signed_in", "last_ok", "error", "finished")},
@@ -5423,7 +5894,7 @@ def build_programme():
 def api_setup_programme(b):
     if not ALL_FILES:
         raise ValueError("No course files yet: connect IntoStudy and let the first sync finish.")
-    if not (agy_on() or api_key()):
+    if not ai_ready():
         raise ValueError("Connect the AI engine first (step 2).")
     return {"started": run_job("programme", build_programme)}
 
@@ -5638,6 +6109,8 @@ ROUTES = {
     ("POST", "/api/ping"): api_ping,
     ("POST", "/api/topic/files"): api_topic_files,
     ("POST", "/api/settings"): api_settings,
+    ("POST", "/api/ai/provider"): api_ai_provider,
+    ("POST", "/api/ai/cli"): api_ai_cli,
     ("POST", "/api/class/start"): api_class_start,
     ("POST", "/api/class/stop"): api_class_stop,
     ("POST", "/api/class/list"): api_class_list,
@@ -5650,7 +6123,7 @@ TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".s
 
 # ---------- the phone version: one password, a signed cookie ----------
 # Things that need the Mac itself (its files, agy/whisper, the Compass browser, settings in .env).
-MAC_ROUTES = {api_file_view, api_work_save, api_file_open, api_agent, api_compass, api_handoff, api_handoff_result,
+MAC_ROUTES = {api_ai_provider, api_ai_cli, api_file_view, api_work_save, api_file_open, api_agent, api_compass, api_handoff, api_handoff_result,
               api_handoff_open, api_files_sort, api_files_assign, api_files_check, api_sync_start, api_settings,
               api_class_start, api_class_stop, api_class_redo, api_class_delete, api_setup_name, api_setup_agy,
               api_setup_courses, api_setup_programme, api_setup_done, api_compass_connect, api_update, api_timetable_image,

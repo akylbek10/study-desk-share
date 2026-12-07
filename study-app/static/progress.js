@@ -245,7 +245,7 @@ async function paneReview(t) {
           <a class="btn sm" href="#/topic/${t.id}/check">${icon("target")}Check</a>
         </div>
       </div>
-      ${r.md ? `<article class="panel pad md review-sheet">${md(r.md)}</article>` : `<div class="rows empty-note"><b>No review notes yet</b>${S.has_key ? "They couldn't be written just now. Try again." : "Connect Gemini in Settings first."}<div style="margin-top:10px"><button class="btn sm primary" type="button" id="rv-refresh">Write the review notes</button></div></div>`}
+      ${r.md ? `<article class="panel pad md review-sheet">${md(r.md)}</article>` : `<div class="rows empty-note"><b>No review notes yet</b>${S.has_key ? "They couldn't be written just now. Try again." : "Connect an AI in Settings first."}<div style="margin-top:10px"><button class="btn sm primary" type="button" id="rv-refresh">Write the review notes</button></div></div>`}
       <section class="section">
         <div class="section-head"><h2>Your own notes</h2><p>Anything you want to remember about this topic${S.telegram ? ". They show here and in Telegram" : ""}.</p></div>
         <textarea id="rv-mine" rows="${Math.min(14, Math.max(5, (r.mine || "").split("\n").length + 1))}" placeholder="What you learned, your mistakes, things to remember…">${esc(r.mine || "")}</textarea>

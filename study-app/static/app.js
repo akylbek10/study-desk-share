@@ -214,7 +214,7 @@ function setNav(key, title) {
 addEventListener("scroll", () => $(".topbar").classList.toggle("scrolled", scrollY > 30), { passive: true });
 
 const keyNotice = () => S.has_key ? "" :
-  `<div class="notice">${icon("info")}<div><b>Connect Gemini to turn on the tutor, practice marking and the assistant.</b><br>Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, then paste it in <a href="#/settings">Settings</a>.</div></div>`;
+  `<div class="notice">${icon("info")}<div><b>Connect an AI to turn on the tutor, practice marking and the assistant.</b><br>In <a href="#/settings">Settings</a>: a free Gemini key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, or another AI such as Kimi, ChatGPT or DeepSeek.</div></div>`;
 
 /* =====================================================================
    TODAY
@@ -1143,7 +1143,11 @@ function renderSettings() {
       ${onedriveSettingsHTML()}
       ${outlookSettingsHTML()}
       <section class="panel pad" style="display:grid;gap:14px">
-        <h2>Gemini</h2>
+        <h2>AI engine</h2>
+        <p class="muted small">${S.ai?.engine === "cli" ? `Study Desk uses <b>${esc(S.ai.cli_name)}</b> with your subscription for everything.` : S.ai?.engine === "openai" ? `Study Desk uses <b>${esc(S.ai.model)}</b> for everything.` : S.ai?.engine === "agy" ? "Study Desk uses Gemini through Antigravity, with the Gemini key below as a backup." : S.ai?.engine === "key" ? "Study Desk uses Gemini with the key below." : "No AI is connected yet: add a Gemini key below, or connect another AI."}</p>
+        <details ${S.ai?.engine === "cli" ? "open" : ""}><summary>Use your subscription: Claude, ChatGPT or Kimi (no key needed)</summary>${aiCliHTML(S.ai)}</details>
+        <details ${S.ai?.engine === "openai" ? "open" : ""}><summary>Use an API key: Kimi, OpenAI, DeepSeek, OpenRouter, Ollama…</summary>${aiProviderHTML(S.ai)}</details>
+        <h3 class="small" style="margin-top:6px">Gemini</h3>
         <p class="muted small">${S.has_key ? "A key is saved on this Mac. Paste a new one to replace it." : `Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. It's saved only in this app's folder.`}</p>
         <label class="field"><span>API key</span>
           <div style="display:flex;gap:8px"><input type="password" id="key" placeholder="${S.has_key ? "Saved. Paste a new key to replace it" : "Paste your key (starts with AIza)"}" autocomplete="off"><button class="btn primary" id="savekey" type="button">Save key</button></div>
@@ -1179,6 +1183,7 @@ function renderSettings() {
     store.set("palette", c.dataset.pick); applyTheme(); renderSettings();
     toast(`${window.PALETTES[c.dataset.pick].name} scheme on. Open Today to see it in place.`);
   });
+  window.onAiChanged = async () => { await refresh(); renderSettings(); };
   const msg = $("#keymsg");
   $("#savekey").onclick = async e => {
     const k = $("#key").value.trim();

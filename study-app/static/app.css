@@ -1017,3 +1017,18 @@ a.fc-stat:hover { text-decoration: none; border-color: var(--rule-strong); }
 .question .ans:disabled { opacity: .6; }
 @media (max-width: 640px) { .exam-new, .paper-head, .exam-submit { padding: 18px 16px; } .topic-picks { grid-template-columns: 1fr; } }
 .rows.empty h3 .spinner, .notice .spinner { display: inline-block; vertical-align: -2px; margin-right: 6px; }
+
+/* ---------- any AI as the engine (ai.js) ---------- */
+.ai-prov, .ai-cli { display: grid; gap: 12px; margin-top: 12px; }
+.ai-cli select { min-height: 42px; }
+.ai-cli label.field { display: grid; gap: 6px; align-items: start; }
+.ai-cli label.field > span { font-size: 14px; font-weight: 600; }
+.cli-state code { font-size: 12.5px; overflow-wrap: anywhere; }
+.ai-prov select { min-height: 42px; }
+.ai-prov label.field { display: grid; gap: 6px; align-items: start; }
+.ai-prov label.field > span { font-size: 14px; font-weight: 600; }
+.ai-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.ai-row input { flex: 1; min-width: 180px; }
+.ai-now { font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
+.ai-help a { color: inherit; }
+.ai-msg:empty { display: none; }

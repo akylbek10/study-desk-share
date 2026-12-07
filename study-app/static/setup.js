@@ -22,7 +22,7 @@ const U = { st: null, agy: null, open: null, checkingAgy: false, timer: null };
 
 const done = {
   name: () => !!U.st.name,
-  engine: () => !!(U.agy?.signed_in || U.st.engine.has_key),
+  engine: () => !!(U.agy?.signed_in || U.st.engine.has_key || ["openai", "cli"].includes(U.st.engine.ai?.engine)),
   intostudy: () => U.st.intostudy.files > 0 && !U.st.intostudy.running,
   compass: () => U.st.compass.connected || U.st.timetable > 0 || store.get("setup:skip-compass", false),
   programme: () => Object.keys(U.st.programme.subjects).length > 0 && U.st.programme.job?.state !== "running",
@@ -30,12 +30,13 @@ const done = {
 const ORDER = ["name", "engine", "intostudy", "compass", "programme"];
 const TITLES = {
   name: ["Your name", "So Study Desk can greet you"],
-  engine: ["AI engine", "Antigravity (free, with your Google account), or a Gemini key"],
+  engine: ["AI engine", "Gemini (free, with your Google account), or another AI you already pay for"],
   intostudy: ["Connect IntoStudy", "Your course files from man.intostudy.com"],
   compass: ["Connect Compass", "Your timetable, class news and homework"],
   programme: ["Build your programme", "Subjects, topics by week, assessments and exams"],
 };
 
+window.onAiChanged = () => load();
 async function load() {
   try { U.st = await api("/api/setup"); } catch (e) { $("#steps").innerHTML = `<li class="state bad">Study Desk isn't answering: ${esc(e.message)}</li>`; return; }
   if (!U.agy && !U.checkingAgy) checkAgy();
@@ -143,7 +144,12 @@ const BODY = {
       <div class="row"><button class="btn quiet" type="button" data-act="agy-terminal">Sign in in Terminal instead</button><button class="btn quiet" type="button" data-act="agy-recheck">I've signed in</button></div>`;
     else main = `<p>Antigravity is installed${a?.path ? ` (${esc(a.path)})` : ""}. Sign in once with your Google account.</p>
       <div class="row"><button class="btn primary" type="button" data-act="agy-signin">Sign in with Google</button><button class="btn quiet" type="button" data-act="agy-recheck">Check again</button></div>`;
-    return main + `<details ${e.has_key && !a?.signed_in ? "open" : ""}><summary>Or use a Gemini API key instead</summary>
+    if (e.ai?.engine === "openai") main = stateBox(`Study Desk uses ${esc(e.ai.model)} for its tutor, tests and notes.`, "ok");
+    if (e.ai?.engine === "cli") main = stateBox(`Study Desk uses ${esc(e.ai.cli_name)} with your subscription for its tutor, tests and notes.`, "ok");
+    return main + `<details ${e.ai?.engine === "cli" ? "open" : ""}><summary>Or use your Claude, ChatGPT or Kimi subscription (no key)</summary>${aiCliHTML(e.ai)}</details>
+      <details ${e.ai?.engine === "openai" ? "open" : ""}><summary>Or use an API key: Kimi, OpenAI, DeepSeek, OpenRouter, Ollama…</summary>
+      <p style="margin:10px 0">Already pay for another AI's API? Connect it with a key from that service.</p>${aiProviderHTML(e.ai)}</details>
+      <details ${e.has_key && !a?.signed_in ? "open" : ""}><summary>Or use a Gemini API key instead</summary>
       <p style="margin:10px 0">If Antigravity doesn't work for you, get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (the free key allows fewer requests a day). It's saved only on this Mac.</p>
       <div class="row"><input type="password" id="key" placeholder="${e.has_key ? "A key is saved. Paste a new one to replace it" : "Paste your key"}" autocomplete="off"><button class="btn" type="button" data-act="key">Save key</button></div></details>`;
   },
