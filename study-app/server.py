@@ -403,7 +403,8 @@ def agy_on():
     global AGY
     if not os.path.exists(AGY):
         AGY = find_agy()                      # installed by the setup guide after the server started
-    return os.environ.get("STUDY_ENGINE", read_env().get("STUDY_ENGINE", "agy")) == "agy" and os.path.exists(AGY)
+    return (os.environ.get("STUDY_ENGINE", read_env().get("STUDY_ENGINE", "agy")) == "agy" and os.path.exists(AGY)
+            and read_env().get("AGY_OFF") != "1")
 
 
 def _no_ordering(s):
@@ -491,7 +492,23 @@ def ai_public():
     engine = "cli" if cli_on() else "openai" if openai_on() else "agy" if agy_on() else "key" if api_key() else ""
     return {"engine": engine, "base": c["base"], "model": c["model"], "fast": c["fast"] or c["model"], "has_key": bool(c["key"]),
             "cli": k["tool"], "cli_name": CLI_TOOLS.get(k["tool"], {}).get("name", ""), "cli_model": k["model"],
-            "cli_fast": k["fast"]}
+            "cli_fast": k["fast"], "connected": ai_connected(engine)}
+
+
+def ai_connected(engine):
+    """Every AI saved on this Mac, for the list in Settings (Use this / Remove)."""
+    c, k, rows = ai_conf(), cli_conf(), []
+    if k["tool"] in CLI_TOOLS:
+        rows.append({"id": "cli", "name": CLI_TOOLS[k["tool"]]["name"],
+                     "detail": "Your subscription" + (f", model {k['model']}" if k["model"] else "")})
+    if c["base"] and c["model"]:
+        rows.append({"id": "openai", "name": c["model"], "detail": f"API key, {c['base']}"})
+    if os.path.exists(AGY):
+        rows.append({"id": "agy", "name": "Gemini through Antigravity", "off": read_env().get("AGY_OFF") == "1",
+                     "detail": "Removing it only stops Study Desk using it: the Antigravity app stays signed in."})
+    if api_key():
+        rows.append({"id": "key", "name": "Gemini (API key)", "detail": ""})
+    return [{**r, "in_use": r["id"] == engine} for r in rows]
 
 
 AI_QUIRKS = {}     # API address -> the request options it refused once (json_schema, json_object, temperature, max_tokens)
@@ -900,6 +917,112 @@ def api_ai_cli(b):
         raise GeminiError("The AI answered, but not in the format Study Desk needs.")
     env_set(STUDY_ENGINE="cli", AI_CLI=tool, AI_CLI_MODEL=c["model"], AI_CLI_FAST_MODEL=c["fast"] or c["model"])
     return {"ok": True, "seconds": round(time.time() - start), "name": CLI_TOOLS[tool]["name"]}
+
+
+def env_unset(*keys):
+    with LOCK:
+        env = read_env()
+        for k in keys:
+            env.pop(k, None)
+            os.environ.pop(k, None)
+        ENV.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+        os.chmod(ENV, 0o600)
+
+
+def api_ai_engine(b):
+    """Settings' list of saved AIs: use one of them for everything (use) or forget it on this Mac (remove)."""
+    act, which = b.get("action"), b.get("id")
+    have = {r["id"] for r in ai_connected("")}
+    if which not in have:
+        raise GeminiError("That AI isn't connected on this Mac.")
+    if act == "use":
+        if which == "agy":
+            env_unset("AGY_OFF")
+        env_set(STUDY_ENGINE=which)
+        _model_cache["chain"] = None
+        return {"ok": True, "engine": ai_public()["engine"]}
+    if act != "remove":
+        raise ValueError("unknown action")
+    was = ai_public()["engine"]
+    if which == "cli":
+        env_unset("AI_CLI", "AI_CLI_MODEL", "AI_CLI_FAST_MODEL")
+    elif which == "openai":
+        env_unset("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "AI_FAST_MODEL")
+        AI_QUIRKS.clear()
+    elif which == "agy":
+        env_set(AGY_OFF="1")
+    else:
+        env_unset("GEMINI_API_KEY")
+        _model_cache["chain"] = None
+    # the AI in use was removed: carry on with the next one still connected (subscription, API, Antigravity, key)
+    if was == which or not ai_public()["engine"]:
+        left = [r["id"] for r in ai_connected("") if not r.get("off")]
+        env_set(STUDY_ENGINE=left[0] if left else "agy")
+    return {"ok": True, "engine": ai_public()["engine"]}
+
+
+# ---------- start over: the AI in use sorts every file again and rewrites everything it made ----------
+REBUILD = {"state": "idle", "step": ""}
+
+
+def rebuild_all():
+    """Forget what the AIs made (sorting, review notes, lessons) and make it again with the AI in use.
+    What is yours stays: files you put in a topic yourself, progress, test results, your notes, flashcards, mocks."""
+    say = lambda text: REBUILD.update(step=text)
+    try:
+        say("Forgetting how the files were sorted and what was written…")
+        with LOCK:
+            save("file_topics.json", {f: e for f, e in sorted_map().items() if e.get("by") == "you"})
+            save("link_topics.json", {})
+            for tid in TOPICS:
+                r = review_load(tid)
+                if any(k in r for k in ("md", "tg", "made", "files")):
+                    review_save(tid, {k: v for k, v in r.items() if k not in ("md", "tg", "made", "files")})
+                L = learn_load(tid)
+                if L.get("outline") or L.get("subs"):
+                    for s in L.get("subs", {}).values():
+                        for part in ("lesson", "notes", "slides"):
+                            s.pop(part, None)
+                    if not any(L.get("subs", {}).values()):     # nothing of yours in it: the lesson plan is made again too
+                        L = {"outline": None, "subs": {}}
+                    learn_save(tid, L)
+        while SORT_LOCK.locked():                               # an automatic sort is running: let it finish
+            time.sleep(2)
+        say("Sorting every file into its topic…")
+        auto_sort()
+        n = sum(e.get("by") == "ai" for e in sorted_map().values())   # an automatic sort may have done a few meanwhile
+        say("Placing the IntoStudy links…")
+        sort_links()
+        todo = [t for t in sorted(TOPICS.values(), key=lambda t: t["start"], reverse=True)
+                if t["start"] <= today() and (topic_files(t["id"], shared=False) or topic_classes(t["id"]))]
+        failed = []
+        for i, t in enumerate(todo, 1):
+            say(f"Writing review notes: {t['name']} ({i} of {len(todo)})…")
+            try:
+                build_review(t["id"])
+            except Exception as e:
+                failed.append(t["name"])
+                print("rebuild review:", t["id"], type(e).__name__, e)
+                if len(failed) >= 3 and len(failed) == i:   # the AI refuses everything (a limit, signed out)
+                    raise
+        REBUILD.update(state="done", finished=datetime.now().isoformat(timespec="seconds"), step=(
+            f"Done: {n} file{'s' * (n != 1)} sorted by the AI and review notes rewritten for {len(todo) - len(failed)} "
+            f"topic{'s' * (len(todo) - len(failed) != 1)}. "
+            "Lessons in Guided learn are written again when you open them."
+            + (f" Couldn't write the notes for {', '.join(failed)}: they'll be made when you open them." if failed else "")))
+    except Exception as e:
+        REBUILD.update(state="error", step=f"Stopped: {e}. Press the button again to carry on.")
+
+
+def api_ai_rebuild(b):
+    if b.get("action") != "start":
+        return REBUILD
+    if not ai_ready():
+        raise GeminiError("Connect an AI first.")
+    if REBUILD["state"] != "running":
+        REBUILD.update(state="running", step="Starting…", started=datetime.now().isoformat(timespec="seconds"))
+        threading.Thread(target=rebuild_all, daemon=True).start()
+    return REBUILD
 
 
 # The model often writes LaTeX in JSON without doubling the backslash, so "\text" arrives as a tab + "ext",
@@ -6111,6 +6234,8 @@ ROUTES = {
     ("POST", "/api/settings"): api_settings,
     ("POST", "/api/ai/provider"): api_ai_provider,
     ("POST", "/api/ai/cli"): api_ai_cli,
+    ("POST", "/api/ai/engine"): api_ai_engine,
+    ("POST", "/api/ai/rebuild"): api_ai_rebuild,
     ("POST", "/api/class/start"): api_class_start,
     ("POST", "/api/class/stop"): api_class_stop,
     ("POST", "/api/class/list"): api_class_list,
@@ -6123,7 +6248,7 @@ TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".s
 
 # ---------- the phone version: one password, a signed cookie ----------
 # Things that need the Mac itself (its files, agy/whisper, the Compass browser, settings in .env).
-MAC_ROUTES = {api_ai_provider, api_ai_cli, api_file_view, api_work_save, api_file_open, api_agent, api_compass, api_handoff, api_handoff_result,
+MAC_ROUTES = {api_ai_provider, api_ai_cli, api_ai_engine, api_ai_rebuild, api_file_view, api_work_save, api_file_open, api_agent, api_compass, api_handoff, api_handoff_result,
               api_handoff_open, api_files_sort, api_files_assign, api_files_check, api_sync_start, api_settings,
               api_class_start, api_class_stop, api_class_redo, api_class_delete, api_setup_name, api_setup_agy,
               api_setup_courses, api_setup_programme, api_setup_done, api_compass_connect, api_update, api_timetable_image,

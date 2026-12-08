@@ -1145,15 +1145,18 @@ function renderSettings() {
       <section class="panel pad" style="display:grid;gap:14px">
         <h2>AI engine</h2>
         <p class="muted small">${S.ai?.engine === "cli" ? `Study Desk uses <b>${esc(S.ai.cli_name)}</b> with your subscription for everything.` : S.ai?.engine === "openai" ? `Study Desk uses <b>${esc(S.ai.model)}</b> for everything.` : S.ai?.engine === "agy" ? "Study Desk uses Gemini through Antigravity, with the Gemini key below as a backup." : S.ai?.engine === "key" ? "Study Desk uses Gemini with the key below." : "No AI is connected yet: add a Gemini key below, or connect another AI."}</p>
+        ${aiListHTML(S.ai)}
         <details ${S.ai?.engine === "cli" ? "open" : ""}><summary>Use your subscription: Claude, ChatGPT or Kimi (no key needed)</summary>${aiCliHTML(S.ai)}</details>
         <details ${S.ai?.engine === "openai" ? "open" : ""}><summary>Use an API key: Kimi, OpenAI, DeepSeek, OpenRouter, Ollama…</summary>${aiProviderHTML(S.ai)}</details>
         <h3 class="small" style="margin-top:6px">Gemini</h3>
-        <p class="muted small">${S.has_key ? "A key is saved on this Mac. Paste a new one to replace it." : `Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. It's saved only in this app's folder.`}</p>
+        <p class="muted small">${S.ai?.connected?.some(r => r.id === "key") ? "A key is saved on this Mac. Paste a new one to replace it." : `Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. It's saved only in this app's folder.`}</p>
         <label class="field"><span>API key</span>
-          <div style="display:flex;gap:8px"><input type="password" id="key" placeholder="${S.has_key ? "Saved. Paste a new key to replace it" : "Paste your key (starts with AIza)"}" autocomplete="off"><button class="btn primary" id="savekey" type="button">Save key</button></div>
+          <div style="display:flex;gap:8px"><input type="password" id="key" placeholder="${S.ai?.connected?.some(r => r.id === "key") ? "Saved. Paste a new key to replace it" : "Paste your key (starts with AIza)"}" autocomplete="off"><button class="btn primary" id="savekey" type="button">Save key</button></div>
           <span id="keymsg" class="small" role="status"></span></label>
         <label class="field"><span>Model <span class="hint">Leave empty to use the newest Gemini Flash automatically</span></span>
           <div style="display:flex;gap:8px"><input type="text" id="model" value="${esc(S.model)}" placeholder="Automatic"><button class="btn" id="savemodel" type="button">Save</button></div></label>
+        <h3 class="small" style="margin-top:6px">Start over</h3>
+        ${aiRebuildHTML()}
       </section>
       <section class="panel pad" style="display:grid;gap:14px">
         <h2>You</h2>
@@ -1184,6 +1187,7 @@ function renderSettings() {
     toast(`${window.PALETTES[c.dataset.pick].name} scheme on. Open Today to see it in place.`);
   });
   window.onAiChanged = async () => { await refresh(); renderSettings(); };
+  rebuildPoll(false);
   const msg = $("#keymsg");
   $("#savekey").onclick = async e => {
     const k = $("#key").value.trim();

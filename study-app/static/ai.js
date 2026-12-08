@@ -147,3 +147,62 @@ document.addEventListener("click", async e => {
   } catch (err) { say(err.message, "var(--red)"); }
   b.disabled = false;
 });
+
+/* ---------- every AI saved on this Mac: use one, or remove it ---------- */
+function aiListHTML(ai) {
+  const rows = ai?.connected || [];
+  if (!rows.length) return "";
+  return `<div class="ai-list">${rows.map(r => `<div class="ai-item">
+      <div><b>${esc(r.name)}</b> ${r.in_use ? `<span class="tag good">In use</span>` : r.off ? `<span class="tag">Removed</span>` : ""}
+        ${r.detail ? `<div class="small muted">${esc(r.detail)}</div>` : ""}</div>
+      <div class="ai-row">${r.in_use ? "" : `<button class="btn sm" type="button" data-eng-act="use" data-eng="${r.id}">Use this</button>`}
+        ${r.off ? "" : `<button class="btn sm quiet" type="button" data-eng-act="remove" data-eng="${r.id}" data-name="${esc(r.name)}">Remove</button>`}</div>
+    </div>`).join("")}<p class="small ai-msg" role="status"></p></div>`;
+}
+
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-eng-act]");
+  if (!b) return;
+  const act = b.dataset.engAct, id = b.dataset.eng, m = b.closest(".ai-list").querySelector(".ai-msg");
+  if (act === "remove" && !confirm(`Remove ${b.dataset.name} from Study Desk?\n\n` + (id === "agy"
+      ? "Study Desk stops using Antigravity. The Antigravity app itself stays installed and signed in."
+      : id === "cli" ? "Study Desk forgets it. The app stays installed and signed in on this Mac."
+      : "Its key is deleted from this Mac."))) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/ai/engine", { action: act, id });
+    toast(act === "use" ? "Done: Study Desk now uses it for everything."
+      : r.engine ? "Removed. Study Desk carries on with the next AI in the list." : "Removed. No AI is connected now.");
+    window.onAiChanged?.();
+  } catch (err) { m.textContent = err.message; m.style.color = "var(--red)"; b.disabled = false; }
+});
+
+/* ---------- start over: the AI in use sorts every file again and rewrites the notes ---------- */
+function aiRebuildHTML() {
+  return `<div class="ai-rebuild">
+    <p class="small muted">The AI in use sorts every file into its topic again and rewrites all review notes, then Guided learn
+      writes its lessons again as you open them. Your progress, test results, own notes, flashcards, mocks and the files you
+      put in a topic yourself stay.</p>
+    <div class="ai-row"><button class="btn" type="button" id="ai-rebuild">Reset and rebuild everything</button></div>
+    <p class="small ai-rebuild-state" role="status"></p></div>`;
+}
+
+let rebuildTimer = null;
+async function rebuildPoll(start) {
+  const el = document.querySelector(".ai-rebuild-state"), b = document.getElementById("ai-rebuild");
+  if (!el) { clearTimeout(rebuildTimer); return; }
+  try {
+    const r = await api("/api/ai/rebuild", { action: start ? "start" : "status" });
+    el.textContent = r.step || "";
+    el.style.color = r.state === "error" ? "var(--red)" : r.state === "done" ? "var(--green)" : "";
+    b.disabled = r.state === "running";
+    clearTimeout(rebuildTimer);
+    if (r.state === "running") rebuildTimer = setTimeout(() => rebuildPoll(false), 3000);
+  } catch (err) { el.textContent = err.message; el.style.color = "var(--red)"; b.disabled = false; }
+}
+
+document.addEventListener("click", e => {
+  if (e.target.id !== "ai-rebuild") return;
+  if (!confirm("Reset and rebuild everything with the AI in use?\n\nIt sorts every file again and rewrites all review notes and lessons. It takes a while and uses your AI's limits. Your progress and your own notes stay.")) return;
+  rebuildPoll(true);
+});

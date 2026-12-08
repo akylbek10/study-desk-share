@@ -1032,3 +1032,7 @@ a.fc-stat:hover { text-decoration: none; border-color: var(--rule-strong); }
 .ai-now { font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
 .ai-help a { color: inherit; }
 .ai-msg:empty { display: none; }
+.ai-list { display: grid; gap: 8px; }
+.ai-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--rule); border-radius: var(--r-sm); }
+.ai-item .ai-row { gap: 6px; }
+.ai-rebuild { display: grid; gap: 10px; }
